@@ -20,6 +20,11 @@ function buildDbUrl(env, path) {
 async function dbGet(env, path) {
   const res = await fetch(buildDbUrl(env, path));
   if (!res.ok) {
+    if (res.status === 404) {
+      throw new Error(
+        `Firebase Realtime Database not found at ${getDbBaseUrl(env)}. Create it in Firebase Console -> Build -> Realtime Database -> Create Database, and verify FIREBASE_DATABASE_URL.`
+      );
+    }
     const text = await res.text().catch(() => '');
     throw new Error(`Firebase RTDB read failed (${res.status}): ${text}`);
   }
