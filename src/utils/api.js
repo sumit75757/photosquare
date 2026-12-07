@@ -38,6 +38,13 @@ export async function apiRequest(path, options = {}) {
     headers,
   });
 
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    throw new Error(
+      `API returned ${contentType || 'non-JSON'} instead of JSON. Make sure the Node server is running (use "npm start" or "npm run dev" at http://localhost:4000).`
+    );
+  }
+
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));
     throw new Error(errBody.error || `Request failed (${res.status})`);
