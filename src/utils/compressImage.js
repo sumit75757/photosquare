@@ -103,8 +103,8 @@ export async function compressImageToLimit(file, maxBytes = ONE_MB_BYTES) {
   let height = originalHeight;
   const outputMime = 'image/jpeg';
 
-  // Cap initial ultra-large dimensions to 3200px on longest side for fast compression
-  const maxInitialSide = 3200;
+  // Cap initial dimensions to 1920px on longest side for fast, crisp web previews
+  const maxInitialSide = 1920;
   if (Math.max(width, height) > maxInitialSide) {
     const ratio = maxInitialSide / Math.max(width, height);
     width = Math.round(width * ratio);
@@ -112,47 +112,32 @@ export async function compressImageToLimit(file, maxBytes = ONE_MB_BYTES) {
   }
 
   let bestBlob = null;
-  let bestQuality = 0.85;
+  let bestQuality = 0.82;
 
-  for (let scaleAttempt = 0; scaleAttempt < 8; scaleAttempt++) {
+  for (let scaleAttempt = 0; scaleAttempt < 5; scaleAttempt++) {
     const canvas = drawResized(img, width, height);
 
-    // Quick check at max quality 0.92
-    const maxQBlob = await canvasToBlob(canvas, outputMime, 0.92);
-    if (maxQBlob.size <= maxBytes) {
-      bestBlob = maxQBlob;
-      bestQuality = 0.92;
+    // Fast path: 0.82 quality at <=1920px usually fits under target in 1 pass
+    const fastBlob = await canvasToBlob(canvas, outputMime, 0.82);
+    if (fastBlob.size <= maxBytes) {
+      bestBlob = fastBlob;
+      bestQuality = 0.82;
       break;
     }
 
-    // Check minimum acceptable quality 0.30 at current dimensions
-    const minQBlob = await canvasToBlob(canvas, outputMime, 0.3);
-    if (minQBlob.size <= maxBytes) {
-      // Binary search for the highest quality <= maxBytes
-      let low = 0.3;
-      let high = 0.92;
-      bestBlob = minQBlob;
-      bestQuality = 0.3;
-
-      for (let i = 0; i < 6; i++) {
-        const mid = (low + high) / 2;
-        const probe = await canvasToBlob(canvas, outputMime, mid);
-        if (probe.size <= maxBytes) {
-          bestBlob = probe;
-          bestQuality = mid;
-          low = mid;
-        } else {
-          high = mid;
-        }
-      }
+    // Try 0.62 quality before downscaling
+    const medBlob = await canvasToBlob(canvas, outputMime, 0.62);
+    if (medBlob.size <= maxBytes) {
+      bestBlob = medBlob;
+      bestQuality = 0.62;
       break;
     }
 
-    // Even at quality 0.30 it exceeds maxBytes: downscale dimensions by 0.78x
-    bestBlob = minQBlob;
-    bestQuality = 0.3;
-    width = Math.max(320, Math.round(width * 0.78));
-    height = Math.max(320, Math.round(height * 0.78));
+    // Downscale dimensions by 0.75x and retry
+    bestBlob = medBlob;
+    bestQuality = 0.62;
+    width = Math.max(320, Math.round(width * 0.75));
+    height = Math.max(320, Math.round(height * 0.75));
   }
 
   if (!bestBlob) {

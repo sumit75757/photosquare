@@ -419,76 +419,52 @@ export default function AdminDashboard({ user, onOpenClientMode }) {
         await Promise.all(Array.from({ length: Math.min(CONCURRENCY, uploadFiles.length) }, worker));
         await flushRegistered();
       } else {
-        // Compress in browser first (5 workers), then upload lightweight <=1 MB JPEGs in parallel
+        // Pipelined: each of 5 workers compresses 1 photo (with safe fallback) and uploads immediately
         const CONCURRENCY = 5;
-        const compressedFiles = new Array(uploadFiles.length);
-        let compCursor = 0;
+        let cursor = 0;
 
-        async function compressWorker() {
-          while (compCursor < uploadFiles.length) {
-            const idx = compCursor++;
-            const file = uploadFiles[idx];
-            if (includeOriginals) {
-              compressedFiles[idx] = file;
-            } else {
-              const res = await compressImageToLimit(file);
-              compressedFiles[idx] = new File([res.blob], res.fileName, { type: 'image/jpeg' });
+        async function worker() {
+          while (cursor < uploadFiles.length) {
+            const file = uploadFiles[cursor++];
+            try {
+              let fileToUpload = file;
+              if (!includeOriginals) {
+                try {
+                  const res = await compressImageToLimit(file, 450 * 1024);
+                  fileToUpload = new File([res.blob], res.fileName, { type: 'image/jpeg' });
+                } catch {
+                  fileToUpload = file;
+                }
+              }
+
+              let descriptors = [];
+              if (extractFacesOnUpload) {
+                descriptors = await extractFaceDescriptorsFromFile(fileToUpload);
+              }
+
+              const formData = new FormData();
+              formData.append('eventId', selectedEventId);
+              if (selectedAlbumId) formData.append('albumId', selectedAlbumId);
+              formData.append('faceDescriptorsJson', JSON.stringify({ 0: descriptors }));
+              formData.append('files', fileToUpload);
+
+              await apiRequest('/upload', {
+                method: 'POST',
+                body: formData,
+              });
+            } catch (err) {
+              failed++;
+              notify('error', err.message);
+            } finally {
+              done++;
+              setUploadProgress({ done, total: uploadFiles.length, failed });
             }
           }
         }
 
         await Promise.all(
-          Array.from({ length: Math.min(CONCURRENCY, uploadFiles.length) }, compressWorker)
+          Array.from({ length: Math.min(CONCURRENCY, uploadFiles.length) }, worker)
         );
-
-        const chunks = [];
-        for (let i = 0; i < compressedFiles.length; i += 4) {
-          chunks.push(compressedFiles.slice(i, i + 4));
-        }
-
-        let cursor = 0;
-
-        async function worker() {
-          while (cursor < chunks.length) {
-            const batch = chunks[cursor++];
-            const descriptorsMap = {};
-
-            if (extractFacesOnUpload) {
-              await Promise.all(
-                batch.map(async (file, idx) => {
-                  descriptorsMap[idx] = await extractFaceDescriptorsFromFile(file);
-                })
-              );
-            }
-
-            const formData = new FormData();
-            formData.append('eventId', selectedEventId);
-            if (selectedAlbumId) formData.append('albumId', selectedAlbumId);
-            formData.append('faceDescriptorsJson', JSON.stringify(descriptorsMap));
-            batch.forEach((f) => formData.append('files', f));
-
-            let success = false;
-            for (let attempt = 1; attempt <= 2 && !success; attempt++) {
-              try {
-                await apiRequest('/upload', {
-                  method: 'POST',
-                  body: formData,
-                });
-                success = true;
-              } catch (err) {
-                if (attempt === 2) {
-                  failed += batch.length;
-                  notify('error', err.message);
-                }
-              }
-            }
-
-            done += batch.length;
-            setUploadProgress({ done, total: uploadFiles.length, failed });
-          }
-        }
-
-        await Promise.all(Array.from({ length: Math.min(CONCURRENCY, chunks.length) }, worker));
       }
     } catch (err) {
       notify('error', err.message);
