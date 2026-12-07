@@ -1,5 +1,4 @@
 import fs from 'fs';
-import path from 'path';
 import admin from 'firebase-admin';
 import { EventEmitter } from 'events';
 import { v4 as uuidv4 } from 'uuid';
@@ -8,11 +7,9 @@ import { config } from '../config.js';
 export const realtimeBus = new EventEmitter();
 realtimeBus.setMaxListeners(100);
 
-const DATA_DIR = path.join(config.rootDir, 'data');
-const DB_FILE = path.join(DATA_DIR, 'db.json');
-
 let rtdb = null;
-let useFirebase = false;
+let useAdminSdk = false;
+let resolvedDbUrl = '';
 
 function loadServiceAccount() {
   if (config.firebaseServiceAccountJson) {
@@ -24,11 +21,31 @@ function loadServiceAccount() {
   return null;
 }
 
-export function initDatabase() {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
+function getDbBaseUrl() {
+  return (resolvedDbUrl || config.firebaseDatabaseUrl).replace(/\/+$/, '');
+}
 
+function buildRestUrl(dbPath, baseOverride = '') {
+  const cleanPath = String(dbPath || '').replace(/^\/+|\/+$/g, '');
+  const secret = process.env.FIREBASE_DB_SECRET || '';
+  const auth = secret ? `?auth=${encodeURIComponent(secret)}` : '';
+  const base = (baseOverride || getDbBaseUrl()).replace(/\/+$/, '');
+  return `${base}/${cleanPath}.json${auth}`;
+}
+
+async function rtdbFetch(dbPath, init) {
+  let res = await fetch(buildRestUrl(dbPath), init);
+  if (res.status === 404) {
+    const body = await res.clone().json().catch(() => null);
+    if (body?.correctUrl) {
+      resolvedDbUrl = body.correctUrl;
+      res = await fetch(buildRestUrl(dbPath, body.correctUrl), init);
+    }
+  }
+  return res;
+}
+
+export function initDatabase() {
   try {
     const serviceAccount = loadServiceAccount();
     if (serviceAccount && !admin.apps.length) {
@@ -37,151 +54,81 @@ export function initDatabase() {
         databaseURL: config.firebaseDatabaseUrl,
       });
       rtdb = admin.database();
-      useFirebase = true;
-      console.log('[DB] Connected to Firebase Realtime Database:', config.firebaseDatabaseUrl);
-    } else {
-      console.log('[DB] Using local JSON Realtime Store at', DB_FILE);
+      useAdminSdk = true;
+      console.log('[DB] Connected to Firebase RTDB (Admin SDK):', config.firebaseDatabaseUrl);
+      return;
     }
   } catch (err) {
-    console.warn('[DB] Firebase Admin init failed, using local JSON store:', err.message);
-    useFirebase = false;
+    console.warn('[DB] Firebase Admin SDK init failed, using RTDB REST API:', err.message);
   }
-
-  ensureInitialData();
-}
-
-function getDefaultData() {
-  const ownerId = 'owner-1';
-  const now = new Date().toISOString();
-  return {
-    studioSettings: {
-      name: 'Apt Aura Photography',
-      tagline: 'Timeless Wedding & Event Storytelling',
-      logoUrl: '',
-      coverPhotoUrl: '',
-      primaryColor: '#4f46e5',
-      accentColor: '#0f172a',
-      watermarkText: config.watermarkText,
-      previewMaxEdge: config.previewMaxEdge,
-      previewTargetKb: config.previewTargetKb,
-      retentionDays: config.retentionDays,
-    },
-    team: {
-      [ownerId]: {
-        id: ownerId,
-        name: 'Sumit (Owner)',
-        email: 'patelsumit75757@gmail.com',
-        phone: '+919876543210',
-        role: 'owner',
-        status: 'active',
-        createdAt: now,
-      },
-    },
-    events: {},
-    photos: {},
-    clients: {},
-    favorites: {},
-    notifications: {},
-    auditLogs: {},
-    jobs: {},
-  };
-}
-
-function readLocalDb() {
-  if (!fs.existsSync(DB_FILE)) {
-    const initial = getDefaultData();
-    fs.writeFileSync(DB_FILE, JSON.stringify(initial, null, 2));
-    return initial;
-  }
-  try {
-    return JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
-  } catch {
-    return getDefaultData();
-  }
-}
-
-function writeLocalDb(data) {
-  fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2));
-}
-
-function ensureInitialData() {
-  if (!useFirebase && !fs.existsSync(DB_FILE)) {
-    writeLocalDb(getDefaultData());
-  }
-}
-
-function getByPath(obj, dbPath) {
-  const parts = dbPath.split('/').filter(Boolean);
-  let cur = obj;
-  for (const part of parts) {
-    if (cur == null || typeof cur !== 'object') return null;
-    cur = cur[part];
-  }
-  return cur ?? null;
-}
-
-function setByPath(obj, dbPath, value) {
-  const parts = dbPath.split('/').filter(Boolean);
-  if (parts.length === 0) return value;
-  let cur = obj;
-  for (let i = 0; i < parts.length - 1; i++) {
-    const key = parts[i];
-    if (cur[key] == null || typeof cur[key] !== 'object') {
-      cur[key] = {};
-    }
-    cur = cur[key];
-  }
-  const last = parts[parts.length - 1];
-  if (value === null) {
-    delete cur[last];
-  } else {
-    cur[last] = value;
-  }
-  return obj;
+  useAdminSdk = false;
+  console.log('[DB] Connected to Firebase RTDB (REST API):', getDbBaseUrl());
 }
 
 export async function dbGet(dbPath) {
-  if (useFirebase && rtdb) {
+  if (useAdminSdk && rtdb) {
     const snap = await rtdb.ref(dbPath).get();
     return snap.exists() ? snap.val() : null;
   }
-  const db = readLocalDb();
-  return getByPath(db, dbPath);
+  const res = await rtdbFetch(dbPath);
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(`Firebase RTDB read failed (${res.status}): ${text}`);
+  }
+  return res.json();
 }
 
 export async function dbSet(dbPath, value) {
-  if (useFirebase && rtdb) {
+  if (useAdminSdk && rtdb) {
     await rtdb.ref(dbPath).set(value);
   } else {
-    const db = readLocalDb();
-    setByPath(db, dbPath, value);
-    writeLocalDb(db);
+    const res = await rtdbFetch(dbPath, {
+      method: value === null ? 'DELETE' : 'PUT',
+      headers: value === null ? undefined : { 'Content-Type': 'application/json' },
+      body: value === null ? undefined : JSON.stringify(value),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`Firebase RTDB write failed (${res.status}): ${text}`);
+    }
   }
   realtimeBus.emit('change', { path: dbPath, value, timestamp: Date.now() });
   return value;
 }
 
 export async function dbUpdate(dbPath, partial) {
-  if (useFirebase && rtdb) {
+  let updated;
+  if (useAdminSdk && rtdb) {
     await rtdb.ref(dbPath).update(partial);
-    const updated = await dbGet(dbPath);
-    realtimeBus.emit('change', { path: dbPath, value: updated, timestamp: Date.now() });
-    return updated;
+    updated = await dbGet(dbPath);
+  } else {
+    const res = await rtdbFetch(dbPath, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(partial),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`Firebase RTDB update failed (${res.status}): ${text}`);
+    }
+    updated = await dbGet(dbPath);
   }
-  const db = readLocalDb();
-  const existing = getByPath(db, dbPath) || {};
-  const merged = { ...existing, ...partial };
-  setByPath(db, dbPath, merged);
-  writeLocalDb(db);
-  realtimeBus.emit('change', { path: dbPath, value: merged, timestamp: Date.now() });
-  return merged;
+  realtimeBus.emit('change', { path: dbPath, value: updated, timestamp: Date.now() });
+  return updated;
 }
 
 export async function dbDelete(dbPath) {
   return dbSet(dbPath, null);
 }
 
-export async function logAudit({ actorId = 'system', actorName = 'System', action, targetType, targetId = '', details = '' }) {
+export async function logAudit({
+  actorId = 'system',
+  actorName = 'System',
+  action,
+  targetType,
+  targetId = '',
+  details = '',
+}) {
   const id = uuidv4();
   const entry = {
     id,
@@ -198,5 +145,5 @@ export async function logAudit({ actorId = 'system', actorName = 'System', actio
 }
 
 export function isFirebaseConnected() {
-  return useFirebase;
+  return true;
 }
