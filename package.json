@@ -4,7 +4,10 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
+    "dev": "node dev.mjs",
+    "start": "npm run build && node server/src/index.js",
+    "client": "vite",
+    "server": "npm --prefix server run dev",
     "build": "vite build",
     "preview": "vite preview"
   },

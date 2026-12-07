@@ -1,97 +1,110 @@
-import { useEffect, useRef, useState } from 'react';
-import { FIREBASE_API_KEY } from '../firebase';
-import {
-  fetchPublicDriveImageBlob,
-  listPublicFolderImages,
-} from '../utils/googleDrive';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { apiRequest, subscribeRealtime } from '../utils/api';
 import {
   extractSelfieDescriptor,
-  findMatchingGalleryPhotos,
+  findMatchingPhotosByPreviewUrl,
 } from '../utils/faceMatcher';
-import DriveImage from './DriveImage';
-import '../client.css';
 
 export default function ClientGallery({
-  folderId,
-  folderName,
-  initialMode = 'gallery',
+  initialEventCode = '',
+  albumId = '',
+  standalone = false,
+  onBackToAdmin,
 }) {
-  const [activeTab, setActiveTab] = useState(
-    initialMode === 'selfie' ? 'selfie' : 'gallery'
-  );
-  const [photos, setPhotos] = useState([]);
-  const [loadingPhotos, setLoadingPhotos] = useState(true);
-  const [error, setError] = useState('');
+  const isAlbumMode = Boolean(albumId);
 
-  const [downloadingId, setDownloadingId] = useState('');
-  const [lightboxIndex, setLightboxIndex] = useState(-1);
+  const [step, setStep] = useState(isAlbumMode ? 'gallery' : 'auth'); // 'auth' | 'gallery'
+  const [eventCode, setEventCode] = useState(initialEventCode);
+  const [name, setName] = useState('');
+  const [phone, setPhone] = useState('');
+  const [email, setEmail] = useState('');
 
-  // Selfie Finder state
-  const [selfiePreview, setSelfiePreview] = useState('');
+  // Selfie / Camera state
+  const [selfiePreviewUrl, setSelfiePreviewUrl] = useState('');
+  const [selfieBlob, setSelfieBlob] = useState(null);
   const [cameraOpen, setCameraOpen] = useState(false);
-  const [scanning, setScanning] = useState(false);
-  const [scanProgress, setScanProgress] = useState({ current: 0, total: 0 });
-  const [matchedPhotos, setMatchedPhotos] = useState(null);
-  const [selfieError, setSelfieError] = useState('');
-
-  const selfieInputRef = useRef(null);
   const videoRef = useRef(null);
   const streamRef = useRef(null);
+  const fileInputRef = useRef(null);
+
+  const [authLoading, setAuthLoading] = useState(false);
+  const [loadingAlbum, setLoadingAlbum] = useState(isAlbumMode);
+  const [error, setError] = useState('');
+
+  // Gallery state
+  const [client, setClient] = useState(null);
+  const [galleryData, setGalleryData] = useState(null);
+  const [localFavorites, setLocalFavorites] = useState(() => {
+    if (!albumId) return {};
+    try {
+      return JSON.parse(localStorage.getItem(`photosquare_favs_${albumId}`) || '{}');
+    } catch {
+      return {};
+    }
+  });
+  const [filterMode, setFilterMode] = useState('all'); // 'all' | 'face' | 'favorites' | 'featured'
+  const [selectedAlbumId, setSelectedAlbumId] = useState('all');
+  const [selectedIds, setSelectedIds] = useState(new Set());
+  const [lightboxPhoto, setLightboxPhoto] = useState(null);
+  const [downloadingZip, setDownloadingZip] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(60);
+
+  // Face match state for standalone album mode
+  const [faceMatchIds, setFaceMatchIds] = useState(null); // Map<photoId, confidence> | null
+  const [faceScanning, setFaceScanning] = useState(false);
+  const [scanProgress, setScanProgress] = useState({ current: 0, total: 0 });
 
   useEffect(() => {
-    let cancelled = false;
-    setLoadingPhotos(true);
-    setError('');
-
-    listPublicFolderImages(folderId, FIREBASE_API_KEY)
-      .then((list) => {
-        if (!cancelled) setPhotos(list);
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setError(
-            err?.message ||
-              'Unable to load gallery. Please verify the share link.'
-          );
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingPhotos(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [folderId]);
+    if (initialEventCode) setEventCode(initialEventCode);
+  }, [initialEventCode]);
 
   useEffect(() => {
     return () => {
       stopCamera();
-      if (selfiePreview) URL.revokeObjectURL(selfiePreview);
+      if (selfiePreviewUrl) URL.revokeObjectURL(selfiePreviewUrl);
     };
   }, []);
 
-  const displayedPhotos =
-    activeTab === 'selfie' && matchedPhotos !== null ? matchedPhotos : photos;
+  async function loadPublicAlbum(targetAlbumId) {
+    setLoadingAlbum(true);
+    setError('');
+    try {
+      const data = await apiRequest(`/public/albums/${encodeURIComponent(targetAlbumId)}`);
+      setGalleryData(data);
+    } catch (err) {
+      setError(err.message || 'Could not load gallery.');
+    } finally {
+      setLoadingAlbum(false);
+    }
+  }
 
   useEffect(() => {
-    if (lightboxIndex < 0) return;
-    function onKeyDown(e) {
-      if (e.key === 'Escape') setLightboxIndex(-1);
-      if (e.key === 'ArrowRight') {
-        setLightboxIndex((idx) =>
-          idx < displayedPhotos.length - 1 ? idx + 1 : 0
-        );
-      }
-      if (e.key === 'ArrowLeft') {
-        setLightboxIndex((idx) =>
-          idx > 0 ? idx - 1 : displayedPhotos.length - 1
-        );
-      }
+    if (!isAlbumMode) return;
+    loadPublicAlbum(albumId);
+    const unsub = subscribeRealtime(() => {
+      loadPublicAlbum(albumId).catch(() => {});
+    });
+    return unsub;
+  }, [isAlbumMode, albumId]);
+
+  async function startCamera() {
+    setError('');
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'user', width: { ideal: 720 }, height: { ideal: 720 } },
+        audio: false,
+      });
+      streamRef.current = stream;
+      setCameraOpen(true);
+      setTimeout(() => {
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+        }
+      }, 60);
+    } catch {
+      setError('Camera permission denied or unavailable. You can upload a selfie photo instead.');
     }
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [lightboxIndex, displayedPhotos.length]);
+  }
 
   function stopCamera() {
     if (streamRef.current) {
@@ -101,404 +114,720 @@ export default function ClientGallery({
     setCameraOpen(false);
   }
 
-  async function startCamera() {
-    setSelfieError('');
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user' },
-      });
-      streamRef.current = stream;
-      setCameraOpen(true);
-      requestAnimationFrame(() => {
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-        }
-      });
-    } catch {
-      setSelfieError(
-        'Camera access denied or unavailable. You can upload a selfie photo instead.'
-      );
-    }
-  }
-
-  function captureFromCamera() {
+  function captureSelfie() {
     const video = videoRef.current;
     if (!video) return;
     const canvas = document.createElement('canvas');
     canvas.width = video.videoWidth || 640;
-    canvas.height = video.videoHeight || 480;
+    canvas.height = video.videoHeight || 640;
     const ctx = canvas.getContext('2d');
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    stopCamera();
     canvas.toBlob(
       (blob) => {
-        if (blob) runSelfieMatch(blob);
+        if (blob) {
+          if (selfiePreviewUrl) URL.revokeObjectURL(selfiePreviewUrl);
+          setSelfieBlob(blob);
+          setSelfiePreviewUrl(URL.createObjectURL(blob));
+          stopCamera();
+          if (isAlbumMode) runAlbumFaceMatch(blob);
+        }
       },
       'image/jpeg',
       0.92
     );
   }
 
-  async function runSelfieMatch(selfieBlob) {
-    if (!selfieBlob) return;
-    setSelfieError('');
-    setMatchedPhotos(null);
+  function handleSelfieFile(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (selfiePreviewUrl) URL.revokeObjectURL(selfiePreviewUrl);
+    setSelfieBlob(file);
+    setSelfiePreviewUrl(URL.createObjectURL(file));
+    stopCamera();
+    if (isAlbumMode) runAlbumFaceMatch(file);
+  }
 
-    if (selfiePreview) URL.revokeObjectURL(selfiePreview);
-    setSelfiePreview(URL.createObjectURL(selfieBlob));
+  async function runAlbumFaceMatch(blobToMatch) {
+    const targetBlob = blobToMatch || selfieBlob;
+    if (!targetBlob || !albumId) return;
 
-    if (photos.length === 0) {
-      setSelfieError('There are no photos in this gallery to search.');
+    setFaceScanning(true);
+    setError('');
+    setScanProgress({ current: 0, total: 0 });
+
+    try {
+      const desc = await extractSelfieDescriptor(targetBlob);
+      const serverRes = await apiRequest(`/public/albums/${encodeURIComponent(albumId)}/face-match`, {
+        method: 'POST',
+        body: JSON.stringify({ faceDescriptor: Array.from(desc) }),
+      });
+
+      let matches = serverRes.matches || [];
+      if (serverRes.needsClientScan) {
+        const allPhotos = galleryData?.photos || [];
+        matches = await findMatchingPhotosByPreviewUrl({
+          selfieDescriptor: desc,
+          photos: allPhotos,
+          onProgress: (p) => setScanProgress(p),
+        });
+      }
+
+      const map = {};
+      for (const m of matches) {
+        map[m.photoId] = m.confidence;
+      }
+      setFaceMatchIds(map);
+      setFilterMode('face');
+      setVisibleLimit(60);
+    } catch (err) {
+      setError(err.message || 'Face matching failed.');
+    } finally {
+      setFaceScanning(false);
+    }
+  }
+
+  async function loadGallery(clientId) {
+    const data = await apiRequest(`/clients/${clientId}/gallery`);
+    setGalleryData(data);
+  }
+
+  async function handleEnterGallery(e) {
+    e.preventDefault();
+    setError('');
+    if (!eventCode.trim()) {
+      setError('Please enter your Event Code.');
+      return;
+    }
+    if (!phone.trim() && !email.trim()) {
+      setError('Please enter your phone number or email.');
       return;
     }
 
-    setScanning(true);
-    setScanProgress({ current: 0, total: photos.length });
-
+    setAuthLoading(true);
     try {
-      const descriptor = await extractSelfieDescriptor(selfieBlob);
-      const matches = await findMatchingGalleryPhotos({
-        selfieDescriptor: descriptor,
-        photos,
-        apiKey: FIREBASE_API_KEY,
-        onProgress: (prog) => setScanProgress(prog),
+      let faceDescriptor = [];
+      if (selfieBlob) {
+        const desc = await extractSelfieDescriptor(selfieBlob);
+        faceDescriptor = Array.from(desc);
+      }
+
+      const res = await apiRequest('/clients/auth', {
+        method: 'POST',
+        body: JSON.stringify({
+          eventCode: eventCode.trim(),
+          name: name.trim() || 'Guest',
+          phone: phone.trim(),
+          email: email.trim(),
+          faceDescriptor,
+        }),
       });
-      setMatchedPhotos(matches);
+
+      setClient(res.client);
+      await loadGallery(res.client.id);
+      setStep('gallery');
     } catch (err) {
-      setSelfieError(err?.message || 'Could not match selfie.');
+      setError(err.message || 'Could not open gallery.');
     } finally {
-      setScanning(false);
+      setAuthLoading(false);
     }
   }
 
-  async function handleDownload(photo) {
-    setDownloadingId(photo.id);
+  useEffect(() => {
+    if (isAlbumMode || step !== 'gallery' || !client?.id) return;
+    const unsub = subscribeRealtime(() => {
+      loadGallery(client.id).catch(() => {});
+    });
+    return unsub;
+  }, [isAlbumMode, step, client?.id]);
+
+  async function handleToggleFavorite(photoId) {
+    if (isAlbumMode) {
+      setLocalFavorites((prev) => {
+        const next = { ...prev };
+        if (next[photoId]) delete next[photoId];
+        else next[photoId] = true;
+        localStorage.setItem(`photosquare_favs_${albumId}`, JSON.stringify(next));
+        return next;
+      });
+      return;
+    }
+    if (!client || !galleryData?.event) return;
     try {
-      const blob = await fetchPublicDriveImageBlob(photo.id, FIREBASE_API_KEY);
+      await apiRequest('/favorites/toggle', {
+        method: 'POST',
+        body: JSON.stringify({
+          eventId: galleryData.event.id,
+          clientId: client.id,
+          photoId,
+        }),
+      });
+      await loadGallery(client.id);
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function handleFlagNotMe(photoId) {
+    if (!client) return;
+    try {
+      await apiRequest(`/photos/${photoId}/flag`, {
+        method: 'POST',
+        body: JSON.stringify({
+          clientId: client.id,
+          reason: "This isn't me",
+        }),
+      });
+      if (lightboxPhoto?.id === photoId) setLightboxPhoto(null);
+      await loadGallery(client.id);
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  function toggleSelect(photoId) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(photoId)) next.delete(photoId);
+      else next.add(photoId);
+      return next;
+    });
+  }
+
+  async function handleDownloadZip(idsToDownload) {
+    if (!galleryData?.event) return;
+    setDownloadingZip(true);
+    setError('');
+    try {
+      const res = await fetch(`/api/events/${galleryData.event.id}/download-zip`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clientId: client?.id || undefined,
+          albumId: isAlbumMode ? albumId : undefined,
+          photoIds: idsToDownload,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || 'Failed to download ZIP.');
+      }
+      const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = photo.name || 'photo.jpg';
+      a.download = `${galleryData.event.name.replace(/\s+/g, '_')}_photos.zip`;
+      document.body.appendChild(a);
       a.click();
+      a.remove();
       URL.revokeObjectURL(url);
-    } catch {
-      window.open(
-        `https://drive.google.com/uc?export=download&id=${encodeURIComponent(
-          photo.id
-        )}`,
-        '_blank'
-      );
+    } catch (err) {
+      setError(err.message);
     } finally {
-      setDownloadingId('');
+      setDownloadingZip(false);
     }
   }
 
-  const lightboxPhoto =
-    lightboxIndex >= 0 && lightboxIndex < displayedPhotos.length
-      ? displayedPhotos[lightboxIndex]
-      : null;
+  function handleSharePhoto() {
+    const shareUrl = window.location.href;
+    const text = `Check out photos from ${galleryData?.event?.name || 'our event'}!`;
+    if (navigator.share) {
+      navigator.share({ title: galleryData?.event?.name, text, url: shareUrl }).catch(() => {});
+    } else {
+      window.open(
+        `https://wa.me/?text=${encodeURIComponent(`${text} ${shareUrl}`)}`,
+        '_blank',
+        'noopener,noreferrer'
+      );
+    }
+  }
 
-  return (
-    <div className="client-page">
-      <div className="client-container">
-        <header className="client-header">
-          <div>
-            <div className="client-eyebrow">Photo Collection</div>
-            <h1 className="client-title">{folderName || 'Shared Gallery'}</h1>
-            <p className="client-subtitle">
-              {loadingPhotos
-                ? 'Loading collection...'
-                : `${photos.length} ${
-                    photos.length === 1 ? 'photograph' : 'photographs'
-                  }`}
-            </p>
+  const photos = galleryData?.photos || [];
+  const albums = galleryData?.albums || (galleryData?.album ? [galleryData.album] : []);
+  const favorites = isAlbumMode ? localFavorites : galleryData?.favorites || {};
+  const studio = galleryData?.studio || {};
+  const eventInfo = galleryData?.event || {};
+  const albumInfo = galleryData?.album || null;
+
+  const displayedPhotos = useMemo(() => {
+    let list = photos;
+    if (!isAlbumMode && selectedAlbumId !== 'all') {
+      list = list.filter((p) => p.albumId === selectedAlbumId);
+    }
+    if (filterMode === 'face' && faceMatchIds) {
+      return list
+        .filter((p) => faceMatchIds[p.id] !== undefined)
+        .sort((a, b) => (faceMatchIds[b.id] || 0) - (faceMatchIds[a.id] || 0));
+    }
+    if (filterMode === 'favorites') return list.filter((p) => favorites[p.id]);
+    if (filterMode === 'featured') return list.filter((p) => p.isFeatured);
+    return list;
+  }, [photos, favorites, filterMode, selectedAlbumId, isAlbumMode, faceMatchIds]);
+
+  if (!isAlbumMode && step === 'auth') {
+    return (
+      <div className="client-auth-wrap">
+        <div className="card client-auth-card">
+          <div className="row between" style={{ marginBottom: 10 }}>
+            <h2 style={{ margin: 0 }}>Private Client Gallery</h2>
+            {!standalone && onBackToAdmin && (
+              <button type="button" className="btn btn-sm" onClick={onBackToAdmin}>
+                Studio Login
+              </button>
+            )}
           </div>
+          <p className="muted" style={{ marginTop: 0 }}>
+            Enter your event code and take or upload a quick selfie to unlock your personal photos.
+          </p>
 
-          <div className="client-tabs">
-            <button
-              type="button"
-              className={`client-tab ${activeTab === 'gallery' ? 'active' : ''}`}
-              onClick={() => {
-                setActiveTab('gallery');
-                setLightboxIndex(-1);
-              }}
-            >
-              All Photos
-            </button>
-            <button
-              type="button"
-              className={`client-tab ${activeTab === 'selfie' ? 'active' : ''}`}
-              onClick={() => {
-                setActiveTab('selfie');
-                setLightboxIndex(-1);
-              }}
-            >
-              Find by Selfie
-            </button>
-          </div>
-        </header>
+          {error && <div className="alert alert-error">{error}</div>}
 
-        {error && <div className="client-alert">{error}</div>}
+          <form onSubmit={handleEnterGallery} className="stack">
+            <input
+              className="input"
+              placeholder="Event Code (e.g. RIYA-4821)"
+              value={eventCode}
+              onChange={(e) => setEventCode(e.target.value.toUpperCase())}
+              required
+            />
+            <input
+              className="input"
+              placeholder="Your Name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+            />
+            <div className="row gap-sm">
+              <input
+                className="input"
+                placeholder="Phone (+91...)"
+                value={phone}
+                onChange={(e) => setPhone(e.target.value)}
+              />
+              <input
+                className="input"
+                type="email"
+                placeholder="Email (optional)"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+              />
+            </div>
 
-        {activeTab === 'selfie' && (
-          <section className="selfie-panel">
-            <div className="selfie-preview-box">
+            <div className="selfie-box">
               {cameraOpen ? (
-                <video ref={videoRef} autoPlay playsInline muted />
-              ) : selfiePreview ? (
-                <img src={selfiePreview} alt="Your selfie" />
+                <div className="stack" style={{ alignItems: 'center' }}>
+                  <video ref={videoRef} autoPlay playsInline muted className="selfie-video" />
+                  <div className="row gap-sm">
+                    <button type="button" className="btn btn-primary" onClick={captureSelfie}>
+                      Capture Selfie
+                    </button>
+                    <button type="button" className="btn btn-secondary" onClick={stopCamera}>
+                      Cancel
+                    </button>
+                  </div>
+                </div>
               ) : (
-                <span>Upload or capture a clear front-facing selfie</span>
+                <div className="stack" style={{ alignItems: 'center' }}>
+                  {selfiePreviewUrl && (
+                    <img src={selfiePreviewUrl} alt="Your selfie" className="selfie-preview" />
+                  )}
+                  <div className="row gap-sm">
+                    <button type="button" className="btn btn-secondary" onClick={startCamera}>
+                      {selfiePreviewUrl ? 'Retake Live Selfie' : 'Take Live Selfie'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      Upload Selfie Photo
+                    </button>
+                  </div>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*"
+                    hidden
+                    onChange={handleSelfieFile}
+                  />
+                </div>
               )}
             </div>
 
-            <div>
-              <h2
-                style={{
-                  margin: '0 0 8px',
-                  fontFamily: "Georgia, 'Times New Roman', serif",
-                  fontWeight: 500,
-                  fontSize: '1.35rem',
-                }}
-              >
-                Find Your Photos
-              </h2>
-              <p
-                style={{
-                  margin: '0 0 16px',
-                  color: '#52525b',
-                  fontSize: '0.92rem',
-                  lineHeight: 1.55,
-                }}
-              >
-                Take a quick selfie or upload a photo of yourself. Recognition
-                runs privately in your browser to locate every photo you appear
-                in.
-              </p>
+            <button type="submit" className="btn btn-primary" disabled={authLoading}>
+              {authLoading ? 'Matching Your Face...' : 'Find My Photos'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
 
+  return (
+    <div
+      className="client-gallery-shell"
+      style={{ '--brand-primary': studio.primaryColor || '#4f46e5' }}
+    >
+      <header className="client-hero">
+        <div>
+          <span className="badge" style={{ background: 'rgba(255,255,255,0.2)', color: '#fff' }}>
+            {studio.name || 'Apt Aura Photography'}
+          </span>
+          <h1 style={{ margin: '8px 0 4px' }}>
+            {albumInfo ? `${eventInfo.name || 'Gallery'} — ${albumInfo.name}` : eventInfo.name}
+          </h1>
+          <p style={{ margin: 0, opacity: 0.9 }}>
+            {eventInfo.date} {eventInfo.location ? `· ${eventInfo.location}` : ''}
+            {client?.name ? ` · Welcome, ${client.name}` : ''}
+          </p>
+        </div>
+        <div className="row gap-sm" style={{ flexWrap: 'wrap' }}>
+          {albumInfo?.driveShareUrl && (
+            <a
+              href={albumInfo.driveShareUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="btn btn-secondary"
+            >
+              Open in Google Drive ↗
+            </a>
+          )}
+          {!isAlbumMode && (
+            <button type="button" className="btn btn-secondary" onClick={() => setStep('auth')}>
+              Switch Account / Selfie
+            </button>
+          )}
+          {!standalone && onBackToAdmin && (
+            <button type="button" className="btn btn-secondary" onClick={onBackToAdmin}>
+              Admin View
+            </button>
+          )}
+        </div>
+      </header>
+
+      {error && <div className="alert alert-error">{error}</div>}
+      {loadingAlbum && <div className="card muted">Loading gallery photos...</div>}
+
+      {/* Standalone Album Face-Match Bar (No input fields — instant camera or selfie upload) */}
+      {isAlbumMode && !loadingAlbum && photos.length > 0 && (
+        <div className="card" style={{ padding: '16px 20px' }}>
+          <div className="row between" style={{ flexWrap: 'wrap', gap: 12 }}>
+            <div className="row gap-sm" style={{ alignItems: 'center' }}>
+              {selfiePreviewUrl && (
+                <img
+                  src={selfiePreviewUrl}
+                  alt="Selfie"
+                  style={{ width: 46, height: 46, borderRadius: '50%', objectFit: 'cover' }}
+                />
+              )}
+              <div>
+                <strong style={{ display: 'block', fontSize: 14 }}>Find My Face in This Album</strong>
+                <span className="muted" style={{ fontSize: 12 }}>
+                  {faceScanning
+                    ? scanProgress.total > 0
+                      ? `Scanning photos (${scanProgress.current}/${scanProgress.total})...`
+                      : 'Matching your face...'
+                    : faceMatchIds
+                      ? `Found ${Object.keys(faceMatchIds).length} photo(s) matching your face`
+                      : 'Take or upload a selfie to filter only photos with your face'}
+                </span>
+              </div>
+            </div>
+
+            <div className="row gap-xs" style={{ flexWrap: 'wrap' }}>
+              {cameraOpen ? (
+                <div className="row gap-xs">
+                  <video
+                    ref={videoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    style={{ width: 72, height: 72, borderRadius: '50%', objectFit: 'cover' }}
+                  />
+                  <button type="button" className="btn btn-primary btn-sm" onClick={captureSelfie}>
+                    Capture
+                  </button>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={stopCamera}>
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={faceScanning}
+                    onClick={startCamera}
+                  >
+                    Take Live Selfie
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={faceScanning}
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    Upload Selfie
+                  </button>
+                  {faceMatchIds && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        setFaceMatchIds(null);
+                        setFilterMode('all');
+                      }}
+                    >
+                      Show All Photos
+                    </button>
+                  )}
+                </>
+              )}
               <input
-                ref={selfieInputRef}
+                ref={fileInputRef}
                 type="file"
                 accept="image/*"
                 hidden
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) runSelfieMatch(file);
-                  e.target.value = '';
-                }}
+                onChange={handleSelfieFile}
               />
-
-              <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
-                {cameraOpen ? (
-                  <>
-                    <button
-                      type="button"
-                      className="client-btn client-btn-dark"
-                      onClick={captureFromCamera}
-                    >
-                      Capture &amp; Search
-                    </button>
-                    <button
-                      type="button"
-                      className="client-btn"
-                      onClick={stopCamera}
-                    >
-                      Cancel Camera
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      className="client-btn client-btn-dark"
-                      onClick={() => selfieInputRef.current?.click()}
-                      disabled={scanning || loadingPhotos}
-                    >
-                      Upload Selfie
-                    </button>
-                    <button
-                      type="button"
-                      className="client-btn"
-                      onClick={startCamera}
-                      disabled={scanning || loadingPhotos}
-                    >
-                      Use Camera
-                    </button>
-                  </>
-                )}
-              </div>
-
-              {selfieError && (
-                <div className="client-alert" style={{ marginTop: '14px', marginBottom: 0 }}>
-                  {selfieError}
-                </div>
-              )}
-
-              {scanning && (
-                <div style={{ marginTop: '14px' }}>
-                  <div style={{ fontSize: '0.84rem', color: '#52525b' }}>
-                    Scanning photo {scanProgress.current} of{' '}
-                    {scanProgress.total}...
-                  </div>
-                  <div className="client-progress-bar">
-                    <div
-                      className="client-progress-fill"
-                      style={{
-                        width: `${
-                          scanProgress.total
-                            ? Math.round(
-                                (scanProgress.current / scanProgress.total) *
-                                  100
-                              )
-                            : 0
-                        }%`,
-                      }}
-                    />
-                  </div>
-                </div>
-              )}
-
-              {!scanning && matchedPhotos !== null && (
-                <p
-                  style={{
-                    margin: '14px 0 0',
-                    fontSize: '0.9rem',
-                    color: '#18181b',
-                    fontWeight: 500,
-                  }}
-                >
-                  {matchedPhotos.length === 0
-                    ? 'No matching photos found for this selfie. Try another clear front-facing photo.'
-                    : `Found ${matchedPhotos.length} ${
-                        matchedPhotos.length === 1 ? 'photo' : 'photos'
-                      } matching your selfie.`}
-                </p>
-              )}
             </div>
-          </section>
-        )}
-
-        {loadingPhotos ? (
-          <p style={{ color: '#71717a', fontSize: '0.92rem' }}>
-            Loading gallery photographs...
-          </p>
-        ) : activeTab === 'selfie' && matchedPhotos === null ? null : (
-          <div className="client-grid">
-            {displayedPhotos.map((photo, index) => (
-              <article key={photo.id} className="client-photo-card">
-                {typeof photo.confidence === 'number' && (
-                  <span className="client-match-tag">
-                    {photo.confidence}% match
-                  </span>
-                )}
-                <div
-                  className="client-photo-wrap"
-                  onClick={() => setLightboxIndex(index)}
-                >
-                  <DriveImage
-                    fileId={photo.id}
-                    alt={photo.name}
-                    apiKey={FIREBASE_API_KEY}
-                    width={900}
-                    style={{
-                      width: '100%',
-                      height: '100%',
-                      objectFit: 'cover',
-                      display: 'block',
-                    }}
-                  />
-                </div>
-                <div className="client-photo-footer">
-                  <span className="client-photo-name" title={photo.name}>
-                    {photo.name}
-                  </span>
-                  <button
-                    type="button"
-                    className="client-btn"
-                    style={{ padding: '5px 11px', fontSize: '0.78rem' }}
-                    onClick={() => handleDownload(photo)}
-                    disabled={downloadingId === photo.id}
-                  >
-                    {downloadingId === photo.id ? 'Saving...' : 'Download'}
-                  </button>
-                </div>
-              </article>
-            ))}
           </div>
-        )}
+        </div>
+      )}
+
+      {!isAlbumMode && albums.length > 0 && (
+        <div className="card" style={{ padding: '14px 18px' }}>
+          <div className="row between" style={{ flexWrap: 'wrap', gap: 10 }}>
+            <div className="row gap-xs" style={{ flexWrap: 'wrap' }}>
+              <strong style={{ fontSize: 13, marginRight: 6 }}>Albums:</strong>
+              <button
+                type="button"
+                className={`tab-btn ${selectedAlbumId === 'all' ? 'active' : ''}`}
+                onClick={() => setSelectedAlbumId('all')}
+              >
+                All Albums
+              </button>
+              {albums.map((alb) => (
+                <button
+                  key={alb.id}
+                  type="button"
+                  className={`tab-btn ${selectedAlbumId === alb.id ? 'active' : ''}`}
+                  onClick={() => setSelectedAlbumId(alb.id)}
+                >
+                  {alb.name}
+                </button>
+              ))}
+            </div>
+
+            <div className="row gap-xs" style={{ flexWrap: 'wrap' }}>
+              {albums
+                .filter((alb) => alb.driveShareUrl)
+                .map((alb) => (
+                  <a
+                    key={`drive-${alb.id}`}
+                    href={alb.driveShareUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="btn btn-sm btn-secondary"
+                  >
+                    Open {alb.name} in Drive ↗
+                  </a>
+                ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className="row between" style={{ margin: '4px 0', flexWrap: 'wrap', gap: 10 }}>
+        <div className="row gap-sm" style={{ flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className={`tab-btn ${filterMode === 'all' ? 'active' : ''}`}
+            onClick={() => setFilterMode('all')}
+          >
+            All Photos ({photos.length})
+          </button>
+          {faceMatchIds && (
+            <button
+              type="button"
+              className={`tab-btn ${filterMode === 'face' ? 'active' : ''}`}
+              onClick={() => setFilterMode('face')}
+            >
+              My Face Matches ({Object.keys(faceMatchIds).length})
+            </button>
+          )}
+          <button
+            type="button"
+            className={`tab-btn ${filterMode === 'favorites' ? 'active' : ''}`}
+            onClick={() => setFilterMode('favorites')}
+          >
+            Favorites ({Object.keys(favorites).length})
+          </button>
+          <button
+            type="button"
+            className={`tab-btn ${filterMode === 'featured' ? 'active' : ''}`}
+            onClick={() => setFilterMode('featured')}
+          >
+            Featured
+          </button>
+        </div>
+
+        <div className="row gap-sm" style={{ flexWrap: 'wrap' }}>
+          {selectedIds.size > 0 && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!eventInfo.releasedForDownload || downloadingZip}
+              onClick={() => handleDownloadZip(Array.from(selectedIds))}
+            >
+              Download Selected ({selectedIds.size}) ZIP
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={!eventInfo.releasedForDownload || photos.length === 0 || downloadingZip}
+            onClick={() => handleDownloadZip([])}
+          >
+            {eventInfo.releasedForDownload
+              ? downloadingZip
+                ? 'Preparing ZIP...'
+                : 'Download All (ZIP)'
+              : 'Originals Locked Until Release'}
+          </button>
+        </div>
       </div>
 
-      {lightboxPhoto && (
-        <div
-          className="lightbox-backdrop"
-          onClick={() => setLightboxIndex(-1)}
-        >
-          <div
-            className="lightbox-topbar"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <span style={{ fontSize: '0.9rem' }}>
-              {lightboxPhoto.name} ({lightboxIndex + 1} / {displayedPhotos.length})
-            </span>
-            <div style={{ display: 'flex', gap: '10px' }}>
+      {displayedPhotos.length === 0 && !loadingAlbum ? (
+        <div className="card">
+          <p className="muted">No photos in this view yet.</p>
+        </div>
+      ) : (
+        <>
+          <div className="photo-grid">
+            {displayedPhotos.slice(0, visibleLimit).map((photo) => {
+              const isFav = Boolean(favorites[photo.id]);
+              const isSelected = selectedIds.has(photo.id);
+              const faceConf = faceMatchIds?.[photo.id];
+              return (
+                <div key={photo.id} className="photo-card">
+                  <div className="photo-thumb-wrap" onClick={() => setLightboxPhoto(photo)}>
+                    <img src={photo.previewUrl} alt={photo.originalName} loading="lazy" />
+                    <input
+                      type="checkbox"
+                      className="select-check"
+                      checked={isSelected}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={() => toggleSelect(photo.id)}
+                    />
+                    {faceConf !== undefined && (
+                      <span
+                        className="badge badge-success"
+                        style={{ position: 'absolute', bottom: 8, right: 8 }}
+                      >
+                        {faceConf}% Match
+                      </span>
+                    )}
+                  </div>
+                  <div className="photo-meta row between">
+                    <button
+                      type="button"
+                      className={`btn btn-xs ${isFav ? 'btn-primary' : ''}`}
+                      onClick={() => handleToggleFavorite(photo.id)}
+                    >
+                      {isFav ? '♥ Saved' : '♡ Favorite'}
+                    </button>
+                    <div className="row gap-xs">
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        onClick={handleSharePhoto}
+                      >
+                        Share
+                      </button>
+                      {eventInfo.releasedForDownload && (
+                        <a
+                          className="btn btn-xs"
+                          href={photo.downloadUrl}
+                          download={photo.originalName}
+                        >
+                          Download
+                        </a>
+                      )}
+                      {!isAlbumMode && !photo.isPublicEventPhoto && (
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          title="Flag incorrect face match"
+                          onClick={() => handleFlagNotMe(photo.id)}
+                        >
+                          Not me
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          {displayedPhotos.length > visibleLimit && (
+            <div style={{ textAlign: 'center', marginTop: 18 }}>
               <button
                 type="button"
-                className="client-btn"
-                onClick={() => handleDownload(lightboxPhoto)}
-                disabled={downloadingId === lightboxPhoto.id}
+                className="btn btn-secondary"
+                onClick={() => setVisibleLimit((n) => n + 60)}
               >
-                {downloadingId === lightboxPhoto.id ? 'Saving...' : 'Download'}
-              </button>
-              <button
-                type="button"
-                className="client-btn"
-                onClick={() => setLightboxIndex(-1)}
-              >
-                Close
+                Load More ({displayedPhotos.length - visibleLimit} remaining)
               </button>
             </div>
-          </div>
+          )}
+        </>
+      )}
 
-          <div
-            className="lightbox-stage"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <button
-              type="button"
-              className="lightbox-nav"
-              onClick={() =>
-                setLightboxIndex((idx) =>
-                  idx > 0 ? idx - 1 : displayedPhotos.length - 1
-                )
-              }
-              aria-label="Previous photo"
-            >
-              &#8249;
-            </button>
-            <DriveImage
-              fileId={lightboxPhoto.id}
-              alt={lightboxPhoto.name}
-              apiKey={FIREBASE_API_KEY}
-              width={1800}
-              style={{
-                maxWidth: '100%',
-                maxHeight: '78vh',
-                objectFit: 'contain',
-                borderRadius: '6px',
-              }}
-            />
-            <button
-              type="button"
-              className="lightbox-nav"
-              onClick={() =>
-                setLightboxIndex((idx) =>
-                  idx < displayedPhotos.length - 1 ? idx + 1 : 0
-                )
-              }
-              aria-label="Next photo"
-            >
-              &#8250;
-            </button>
+      {lightboxPhoto && (
+        <div className="lightbox-backdrop" onClick={() => setLightboxPhoto(null)}>
+          <div className="lightbox-content" onClick={(e) => e.stopPropagation()}>
+            <img src={lightboxPhoto.previewUrl} alt={lightboxPhoto.originalName} />
+            <div className="row between" style={{ marginTop: 10 }}>
+              <span style={{ color: '#fff', fontSize: 13 }}>
+                {lightboxPhoto.originalName}
+                {lightboxPhoto.matchConfidence
+                  ? ` · Match ${lightboxPhoto.matchConfidence}%`
+                  : ''}
+              </span>
+              <div className="row gap-sm">
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => handleToggleFavorite(lightboxPhoto.id)}
+                >
+                  {favorites[lightboxPhoto.id] ? '♥ Favorited' : '♡ Favorite'}
+                </button>
+                {!isAlbumMode && !lightboxPhoto.isPublicEventPhoto && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => handleFlagNotMe(lightboxPhoto.id)}
+                  >
+                    This isn&apos;t me
+                  </button>
+                )}
+                {eventInfo.releasedForDownload && (
+                  <a
+                    className="btn btn-primary btn-sm"
+                    href={lightboxPhoto.downloadUrl}
+                    download={lightboxPhoto.originalName}
+                  >
+                    Download Full-Res
+                  </a>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setLightboxPhoto(null)}
+                >
+                  Close
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

@@ -1,5 +1,9 @@
 node_modules/
+server/node_modules/
+server/data/
+server/storage/
 dist/
 .env
 .env.*
+server/.env
 .DS_Store

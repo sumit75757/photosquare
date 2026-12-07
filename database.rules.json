@@ -1,0 +1,41 @@
+{
+  "rules": {
+    "studioSettings": {
+      ".read": true,
+      ".write": "auth != null"
+    },
+    "team": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "auditLogs": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "events": {
+      ".read": "auth != null",
+      ".write": "auth != null",
+      "$eventId": {
+        ".read": "data.child('published').val() === true || auth != null"
+      }
+    },
+    "photos": {
+      ".indexOn": ["eventId", "status", "createdAt"],
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "clients": {
+      ".indexOn": ["eventId", "phone"],
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "favorites": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "notifications": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    }
+  }
+}
