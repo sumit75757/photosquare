@@ -14,10 +14,12 @@ import {
 import {
   createAndShareAlbumDriveFolder,
   deleteFileFromStorage,
+  ensureEventDriveFolders,
   extractDriveFolderIdFromUrl,
   getFileBufferFromStorage,
   isDriveConnected,
   listDriveFolderImages,
+  uploadBufferToStorage,
 } from '../services/driveService.js';
 import { applyWatermark } from '../services/imageService.js';
 import { enqueuePhotoJob, getQueueStats } from '../services/jobQueue.js';
@@ -1247,5 +1249,68 @@ router.post('/public/albums/:albumId/face-match', async (req, res, next) => {
     next(err);
   }
 });
+
+router.post(
+  '/public/albums/:albumId/upload',
+  upload.array('files', 20),
+  async (req, res, next) => {
+    try {
+      const album = await dbGet(`albums/${req.params.albumId}`);
+      if (!album) return res.status(404).json({ error: 'Album not found.' });
+
+      const event = await dbGet(`events/${album.eventId}`);
+      if (!event || !event.published || event.archived) {
+        return res.status(403).json({ error: 'This gallery is not published yet.' });
+      }
+      if (!req.files || req.files.length === 0) {
+        return res.status(400).json({ error: 'No files uploaded.' });
+      }
+
+      const folders = await ensureEventDriveFolders(event.name, event.date);
+      const batch = {};
+      const now = new Date().toISOString();
+
+      await Promise.all(
+        req.files.map(async (file) => {
+          const photoId = uuidv4();
+          const up = await uploadBufferToStorage({
+            buffer: file.buffer,
+            fileName: file.originalname,
+            mimeType: file.mimetype || 'image/jpeg',
+            folderId: folders.previewsId,
+            mode: folders.mode,
+          });
+          batch[photoId] = {
+            id: photoId,
+            eventId: event.id,
+            albumId: album.id,
+            originalName: file.originalname,
+            status: 'ready',
+            driveOriginalId: up.fileId,
+            drivePreviewId: up.fileId,
+            driveFolderPath: folders.folderPath,
+            storageMode: folders.mode,
+            previewUrl: `/api/photos/${photoId}/preview`,
+            originalUrl: `/api/photos/${photoId}/download`,
+            sizeOriginal: file.size,
+            sizePreview: file.size,
+            facesDetected: 0,
+            faceDescriptors: [],
+            matchedClients: {},
+            isPublicEventPhoto: true,
+            isFeatured: false,
+            uploadedBy: 'client',
+            createdAt: now,
+          };
+        })
+      );
+
+      await dbUpdate('photos', batch);
+      res.status(201).json({ ok: true, count: req.files.length });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 export default router;

@@ -531,6 +531,16 @@ async function handleApi(request, env) {
       headers.set('Cache-Control', 'no-store');
       return new Response(upstream.body, { status: upstream.status, headers });
     }
+    if (ref?.startsWith('rtdb-blob:')) {
+      const blobId = ref.slice('rtdb-blob:'.length);
+      const b64 = await dbGet(env, `photoBlobs/${blobId}`);
+      if (!b64) return jsonResponse({ error: 'Image data not found.' }, 404);
+      const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+      return new Response(bin, {
+        status: 200,
+        headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store' },
+      });
+    }
     return jsonResponse({ error: 'Image storage requires Node server for local files.' }, 400);
   }
 
@@ -589,6 +599,62 @@ async function handleApi(request, env) {
       },
       photos,
     });
+  }
+
+  const publicUploadMatch = path.match(/^\/public\/albums\/([^/]+)\/upload$/);
+  if (publicUploadMatch && method === 'POST') {
+    const album = await dbGet(env, `albums/${publicUploadMatch[1]}`);
+    if (!album) return jsonResponse({ error: 'Album not found.' }, 404);
+    const event = await dbGet(env, `events/${album.eventId}`);
+    if (!event || !event.published || event.archived) {
+      return jsonResponse({ error: 'This gallery is not published yet.' }, 403);
+    }
+    const formData = await request.formData();
+    const files = formData.getAll('files');
+    if (!files || files.length === 0) {
+      return jsonResponse({ error: 'No files uploaded.' }, 400);
+    }
+
+    const photoBatch = {};
+    const blobBatch = {};
+    const now = new Date().toISOString();
+
+    for (const file of files) {
+      if (typeof file === 'string') continue;
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      let binary = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      }
+      const b64 = btoa(binary);
+      const photoId = crypto.randomUUID();
+      blobBatch[photoId] = b64;
+      photoBatch[photoId] = {
+        id: photoId,
+        eventId: event.id,
+        albumId: album.id,
+        originalName: file.name || 'client_photo.jpg',
+        status: 'ready',
+        driveOriginalId: `rtdb-blob:${photoId}`,
+        drivePreviewId: `rtdb-blob:${photoId}`,
+        storageMode: 'rtdb_blob',
+        previewUrl: `/api/photos/${photoId}/preview`,
+        originalUrl: `/api/photos/${photoId}/download`,
+        sizeOriginal: bytes.length,
+        sizePreview: bytes.length,
+        facesDetected: 0,
+        faceDescriptors: [],
+        matchedClients: {},
+        isPublicEventPhoto: true,
+        isFeatured: false,
+        uploadedBy: 'client',
+        createdAt: now,
+      };
+    }
+
+    await dbUpdate(env, 'photoBlobs', blobBatch);
+    await dbUpdate(env, 'photos', photoBatch);
+    return jsonResponse({ ok: true, count: Object.keys(photoBatch).length }, 201);
   }
 
   const publicFaceMatch = path.match(/^\/public\/albums\/([^/]+)\/face-match$/);

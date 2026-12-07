@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { apiRequest, subscribeRealtime } from '../utils/api';
+import { compressImageToLimit } from '../utils/compressImage';
 import {
   extractSelfieDescriptor,
   findMatchingPhotosByPreviewUrl,
@@ -53,6 +54,12 @@ export default function ClientGallery({
   const [faceMatchIds, setFaceMatchIds] = useState(null); // Map<photoId, confidence> | null
   const [faceScanning, setFaceScanning] = useState(false);
   const [scanProgress, setScanProgress] = useState({ current: 0, total: 0 });
+
+  // Client photo upload with compression
+  const [clientUploading, setClientUploading] = useState(false);
+  const [clientUploadProgress, setClientUploadProgress] = useState({ done: 0, total: 0 });
+  const [clientUploadMsg, setClientUploadMsg] = useState('');
+  const clientUploadInputRef = useRef(null);
 
   useEffect(() => {
     if (initialEventCode) setEventCode(initialEventCode);
@@ -239,6 +246,69 @@ export default function ClientGallery({
     });
     return unsub;
   }, [isAlbumMode, step, client?.id]);
+
+  async function handleClientFilesSelected(e) {
+    const files = Array.from(e.target.files || []).filter((f) => f.type.startsWith('image/'));
+    e.target.value = '';
+    if (files.length === 0 || !albumId) return;
+
+    setClientUploading(true);
+    setClientUploadMsg('');
+    setError('');
+    setClientUploadProgress({ done: 0, total: files.length });
+
+    try {
+      // 1. Compress in parallel (5 workers, max ~400 KB per image)
+      const compressedFiles = new Array(files.length);
+      let compCursor = 0;
+
+      async function compressWorker() {
+        while (compCursor < files.length) {
+          const idx = compCursor++;
+          const res = await compressImageToLimit(files[idx], 400 * 1024);
+          compressedFiles[idx] = new File([res.blob], res.fileName, { type: 'image/jpeg' });
+        }
+      }
+
+      await Promise.all(
+        Array.from({ length: Math.min(5, files.length) }, compressWorker)
+      );
+
+      // 2. Upload compressed images in parallel chunks of 4
+      const chunks = [];
+      for (let i = 0; i < compressedFiles.length; i += 4) {
+        chunks.push(compressedFiles.slice(i, i + 4));
+      }
+
+      let done = 0;
+      let upCursor = 0;
+
+      async function uploadWorker() {
+        while (upCursor < chunks.length) {
+          const batch = chunks[upCursor++];
+          const fd = new FormData();
+          batch.forEach((f) => fd.append('files', f));
+          await apiRequest(`/public/albums/${encodeURIComponent(albumId)}/upload`, {
+            method: 'POST',
+            body: fd,
+          });
+          done += batch.length;
+          setClientUploadProgress({ done, total: files.length });
+        }
+      }
+
+      await Promise.all(
+        Array.from({ length: Math.min(4, chunks.length) }, uploadWorker)
+      );
+
+      setClientUploadMsg(`Uploaded ${files.length} compressed photo(s) to the gallery!`);
+      await loadPublicAlbum(albumId);
+    } catch (err) {
+      setError(err.message || 'Client upload failed.');
+    } finally {
+      setClientUploading(false);
+    }
+  }
 
   async function handleToggleFavorite(photoId) {
     if (isAlbumMode) {
@@ -480,6 +550,28 @@ export default function ClientGallery({
           </p>
         </div>
         <div className="row gap-sm" style={{ flexWrap: 'wrap' }}>
+          {isAlbumMode && (
+            <>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={clientUploading}
+                onClick={() => clientUploadInputRef.current?.click()}
+              >
+                {clientUploading
+                  ? `Uploading ${clientUploadProgress.done}/${clientUploadProgress.total}...`
+                  : '+ Upload Photos'}
+              </button>
+              <input
+                ref={clientUploadInputRef}
+                type="file"
+                multiple
+                accept="image/*"
+                hidden
+                onChange={handleClientFilesSelected}
+              />
+            </>
+          )}
           {albumInfo?.driveShareUrl && (
             <a
               href={albumInfo.driveShareUrl}
@@ -504,6 +596,7 @@ export default function ClientGallery({
       </header>
 
       {error && <div className="alert alert-error">{error}</div>}
+      {clientUploadMsg && <div className="alert alert-success">{clientUploadMsg}</div>}
       {loadingAlbum && <div className="card muted">Loading gallery photos...</div>}
 
       {/* Standalone Album Face-Match Bar (No input fields — instant camera or selfie upload) */}
