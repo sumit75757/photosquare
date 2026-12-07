@@ -11,7 +11,7 @@ export const config = {
   clientOrigin: process.env.CLIENT_ORIGIN || 'http://localhost:5173',
   firebaseDatabaseUrl:
     process.env.FIREBASE_DATABASE_URL ||
-    'https://sumitkathrotiya-4ed65-default-rtdb.firebaseio.com',
+    'https://sumitkathrotiya-4ed65-default-rtdb.asia-southeast1.firebasedatabase.app',
   firebaseServiceAccountPath: process.env.FIREBASE_SERVICE_ACCOUNT_PATH || '',
   firebaseServiceAccountJson: process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '',
   googleServiceAccountPath: process.env.GOOGLE_SERVICE_ACCOUNT_PATH || '',

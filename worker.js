@@ -1,4 +1,4 @@
-const DEFAULT_DB_URL = 'https://sumitkathrotiya-4ed65-default-rtdb.firebaseio.com';
+const DEFAULT_DB_URL = 'https://sumitkathrotiya-4ed65-default-rtdb.asia-southeast1.firebasedatabase.app';
 
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -7,22 +7,37 @@ function jsonResponse(data, status = 200) {
   });
 }
 
+let resolvedDbUrl = '';
+
 function getDbBaseUrl(env) {
-  return (env.FIREBASE_DATABASE_URL || DEFAULT_DB_URL).replace(/\/+$/, '');
+  return (resolvedDbUrl || env.FIREBASE_DATABASE_URL || DEFAULT_DB_URL).replace(/\/+$/, '');
 }
 
-function buildDbUrl(env, path) {
+function buildDbUrl(env, path, baseOverride = '') {
   const cleanPath = String(path || '').replace(/^\/+|\/+$/g, '');
   const auth = env.FIREBASE_DB_SECRET ? `?auth=${encodeURIComponent(env.FIREBASE_DB_SECRET)}` : '';
-  return `${getDbBaseUrl(env)}/${cleanPath}.json${auth}`;
+  const base = (baseOverride || getDbBaseUrl(env)).replace(/\/+$/, '');
+  return `${base}/${cleanPath}.json${auth}`;
+}
+
+async function rtdbFetch(env, path, init) {
+  let res = await fetch(buildDbUrl(env, path), init);
+  if (res.status === 404) {
+    const body = await res.clone().json().catch(() => null);
+    if (body?.correctUrl) {
+      resolvedDbUrl = body.correctUrl;
+      res = await fetch(buildDbUrl(env, path, body.correctUrl), init);
+    }
+  }
+  return res;
 }
 
 async function dbGet(env, path) {
-  const res = await fetch(buildDbUrl(env, path));
+  const res = await rtdbFetch(env, path);
   if (!res.ok) {
-    if (res.status === 404) {
+    if (res.status === 401) {
       throw new Error(
-        `Firebase Realtime Database not found at ${getDbBaseUrl(env)}. Create it in Firebase Console -> Build -> Realtime Database -> Create Database, and verify FIREBASE_DATABASE_URL.`
+        'Firebase RTDB Permission denied (401). Set FIREBASE_DB_SECRET in Cloudflare Variables, or update Firebase Realtime Database Rules.'
       );
     }
     const text = await res.text().catch(() => '');
@@ -32,7 +47,7 @@ async function dbGet(env, path) {
 }
 
 async function dbSet(env, path, value) {
-  const res = await fetch(buildDbUrl(env, path), {
+  const res = await rtdbFetch(env, path, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(value),
@@ -45,7 +60,7 @@ async function dbSet(env, path, value) {
 }
 
 async function dbUpdate(env, path, partial) {
-  const res = await fetch(buildDbUrl(env, path), {
+  const res = await rtdbFetch(env, path, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(partial),
@@ -58,7 +73,7 @@ async function dbUpdate(env, path, partial) {
 }
 
 async function dbDelete(env, path) {
-  const res = await fetch(buildDbUrl(env, path), { method: 'DELETE' });
+  const res = await rtdbFetch(env, path, { method: 'DELETE' });
   if (!res.ok) {
     const text = await res.text().catch(() => '');
     throw new Error(`Firebase RTDB delete failed (${res.status}): ${text}`);
