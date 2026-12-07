@@ -72,6 +72,7 @@ export default function AdminDashboard({ user, onOpenClientMode }) {
   // Bulk upload state
   const [uploadFiles, setUploadFiles] = useState([]);
   const [extractFacesOnUpload, setExtractFacesOnUpload] = useState(false);
+  const [includeOriginals, setIncludeOriginals] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState({ done: 0, total: 0, failed: 0 });
   const fileInputRef = useRef(null);
@@ -348,7 +349,21 @@ export default function AdminDashboard({ user, onOpenClientMode }) {
 
         const CONCURRENCY = 5;
         let cursor = 0;
-        const registeredItems = [];
+        let pendingFlush = [];
+
+        async function flushRegistered() {
+          if (pendingFlush.length === 0) return;
+          const toSend = pendingFlush;
+          pendingFlush = [];
+          await apiRequest('/photos/register', {
+            method: 'POST',
+            body: JSON.stringify({
+              eventId: selectedEventId,
+              albumId: selectedAlbumId || '',
+              items: toSend,
+            }),
+          });
+        }
 
         async function worker() {
           while (cursor < uploadFiles.length) {
@@ -358,31 +373,40 @@ export default function AdminDashboard({ user, onOpenClientMode }) {
                 compressImageToLimit(file),
                 extractFacesOnUpload ? extractFaceDescriptorsFromFile(file) : Promise.resolve([]),
               ]);
-              const [origUp, prevUp] = await Promise.all([
-                uploadFileToDrive({
+
+              const prevUp = await uploadFileToDrive({
+                accessToken: driveToken,
+                blob: compressed.blob,
+                fileName: compressed.fileName,
+                mimeType: 'image/jpeg',
+                folderId: previewsFolderId,
+              });
+
+              let origId = prevUp.id;
+              if (includeOriginals) {
+                const origUp = await uploadFileToDrive({
                   accessToken: driveToken,
                   blob: file,
                   fileName: file.name,
                   mimeType: file.type || 'image/jpeg',
                   folderId: originalsFolderId,
-                }),
-                uploadFileToDrive({
-                  accessToken: driveToken,
-                  blob: compressed.blob,
-                  fileName: `preview_${file.name.replace(/\.[^.]+$/, '')}.jpg`,
-                  mimeType: 'image/jpeg',
-                  folderId: previewsFolderId,
-                }),
-              ]);
-              registeredItems.push({
+                });
+                origId = origUp.id;
+              }
+
+              pendingFlush.push({
                 originalName: file.name,
-                driveOriginalId: `drive-public:${origUp.id}`,
+                driveOriginalId: `drive-public:${origId}`,
                 drivePreviewId: `drive-public:${prevUp.id}`,
                 driveFolderPath: `/${safeName}`,
-                sizeOriginal: file.size,
+                sizeOriginal: includeOriginals ? file.size : compressed.blob.size,
                 sizePreview: compressed.blob.size,
                 faceDescriptors,
               });
+
+              if (pendingFlush.length >= 10) {
+                await flushRegistered();
+              }
             } catch {
               failed++;
             } finally {
@@ -393,26 +417,36 @@ export default function AdminDashboard({ user, onOpenClientMode }) {
         }
 
         await Promise.all(Array.from({ length: Math.min(CONCURRENCY, uploadFiles.length) }, worker));
-
-        if (registeredItems.length > 0) {
-          await apiRequest('/photos/register', {
-            method: 'POST',
-            body: JSON.stringify({
-              eventId: selectedEventId,
-              albumId: selectedAlbumId || '',
-              items: registeredItems,
-            }),
-          });
-        }
+        await flushRegistered();
       } else {
-        // Parallel chunked server upload (2 files per request, 4 concurrent requests)
+        // Compress in browser first (5 workers), then upload lightweight <=1 MB JPEGs in parallel
+        const CONCURRENCY = 5;
+        const compressedFiles = new Array(uploadFiles.length);
+        let compCursor = 0;
+
+        async function compressWorker() {
+          while (compCursor < uploadFiles.length) {
+            const idx = compCursor++;
+            const file = uploadFiles[idx];
+            if (includeOriginals) {
+              compressedFiles[idx] = file;
+            } else {
+              const res = await compressImageToLimit(file);
+              compressedFiles[idx] = new File([res.blob], res.fileName, { type: 'image/jpeg' });
+            }
+          }
+        }
+
+        await Promise.all(
+          Array.from({ length: Math.min(CONCURRENCY, uploadFiles.length) }, compressWorker)
+        );
+
         const chunks = [];
-        for (let i = 0; i < uploadFiles.length; i += 2) {
-          chunks.push(uploadFiles.slice(i, i + 2));
+        for (let i = 0; i < compressedFiles.length; i += 4) {
+          chunks.push(compressedFiles.slice(i, i + 4));
         }
 
         let cursor = 0;
-        const CONCURRENCY = 4;
 
         async function worker() {
           while (cursor < chunks.length) {
@@ -1067,6 +1101,15 @@ export default function AdminDashboard({ user, onOpenClientMode }) {
                 onChange={(e) => setExtractFacesOnUpload(e.target.checked)}
               />
               Auto-extract face embeddings on upload
+            </label>
+
+            <label className="row gap-xs" style={{ fontSize: 13 }}>
+              <input
+                type="checkbox"
+                checked={includeOriginals}
+                onChange={(e) => setIncludeOriginals(e.target.checked)}
+              />
+              Also upload full-res originals (slower)
             </label>
           </div>
 
