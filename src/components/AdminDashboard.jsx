@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { getStoredDriveToken } from '../firebase';
 import {
   apiRequest,
   getActiveAdminActor,
@@ -6,7 +7,12 @@ import {
   subscribeRealtime,
 } from '../utils/api';
 import { extractFaceDescriptorsFromFile } from '../utils/faceMatcher';
-import { formatBytes } from '../utils/compressImage';
+import { compressImageToLimit, formatBytes } from '../utils/compressImage';
+import {
+  findOrCreateFolderPath,
+  shareFolderPublicly,
+  uploadFileToDrive,
+} from '../utils/googleDrive';
 
 const TABS = [
   { id: 'events', label: 'Events & Calendar' },
@@ -65,7 +71,7 @@ export default function AdminDashboard({ user, onOpenClientMode }) {
 
   // Bulk upload state
   const [uploadFiles, setUploadFiles] = useState([]);
-  const [extractFacesOnUpload, setExtractFacesOnUpload] = useState(true);
+  const [extractFacesOnUpload, setExtractFacesOnUpload] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState({ done: 0, total: 0, failed: 0 });
   const fileInputRef = useRef(null);
@@ -328,51 +334,137 @@ export default function AdminDashboard({ user, onOpenClientMode }) {
     setUploading(true);
     setUploadProgress({ done: 0, total: uploadFiles.length, failed: 0 });
 
-    const BATCH_SIZE = 10;
     let done = 0;
     let failed = 0;
+    const driveToken = getStoredDriveToken();
 
-    for (let i = 0; i < uploadFiles.length; i += BATCH_SIZE) {
-      const batch = uploadFiles.slice(i, i + BATCH_SIZE);
-      const descriptorsMap = {};
+    try {
+      // Fast parallel path when signed in with Google Drive (works on Cloudflare Workers & Node)
+      if (driveToken && selectedEvent) {
+        const safeName = `${selectedEvent.name.replace(/\s+/g, '_')}_${selectedEvent.date}`;
+        const originalsFolderId = await findOrCreateFolderPath(driveToken, `PhotoSquare/${safeName}/originals`);
+        const previewsFolderId = await findOrCreateFolderPath(driveToken, `PhotoSquare/${safeName}/previews`);
+        await shareFolderPublicly(driveToken, previewsFolderId).catch(() => {});
 
-      if (extractFacesOnUpload) {
-        await Promise.all(
-          batch.map(async (file, idx) => {
-            descriptorsMap[idx] = await extractFaceDescriptorsFromFile(file);
-          })
-        );
-      }
+        const CONCURRENCY = 5;
+        let cursor = 0;
+        const registeredItems = [];
 
-      const formData = new FormData();
-      formData.append('eventId', selectedEventId);
-      if (selectedAlbumId) formData.append('albumId', selectedAlbumId);
-      formData.append('faceDescriptorsJson', JSON.stringify(descriptorsMap));
-      batch.forEach((f) => formData.append('files', f));
-
-      let success = false;
-      for (let attempt = 1; attempt <= 2 && !success; attempt++) {
-        try {
-          await apiRequest('/upload', {
-            method: 'POST',
-            body: formData,
-          });
-          success = true;
-        } catch {
-          if (attempt === 2) failed += batch.length;
+        async function worker() {
+          while (cursor < uploadFiles.length) {
+            const file = uploadFiles[cursor++];
+            try {
+              const [compressed, faceDescriptors] = await Promise.all([
+                compressImageToLimit(file),
+                extractFacesOnUpload ? extractFaceDescriptorsFromFile(file) : Promise.resolve([]),
+              ]);
+              const [origUp, prevUp] = await Promise.all([
+                uploadFileToDrive({
+                  accessToken: driveToken,
+                  blob: file,
+                  fileName: file.name,
+                  mimeType: file.type || 'image/jpeg',
+                  folderId: originalsFolderId,
+                }),
+                uploadFileToDrive({
+                  accessToken: driveToken,
+                  blob: compressed.blob,
+                  fileName: `preview_${file.name.replace(/\.[^.]+$/, '')}.jpg`,
+                  mimeType: 'image/jpeg',
+                  folderId: previewsFolderId,
+                }),
+              ]);
+              registeredItems.push({
+                originalName: file.name,
+                driveOriginalId: `drive-public:${origUp.id}`,
+                drivePreviewId: `drive-public:${prevUp.id}`,
+                driveFolderPath: `/${safeName}`,
+                sizeOriginal: file.size,
+                sizePreview: compressed.blob.size,
+                faceDescriptors,
+              });
+            } catch {
+              failed++;
+            } finally {
+              done++;
+              setUploadProgress({ done, total: uploadFiles.length, failed });
+            }
+          }
         }
-      }
 
-      done += batch.length;
-      setUploadProgress({ done, total: uploadFiles.length, failed });
+        await Promise.all(Array.from({ length: Math.min(CONCURRENCY, uploadFiles.length) }, worker));
+
+        if (registeredItems.length > 0) {
+          await apiRequest('/photos/register', {
+            method: 'POST',
+            body: JSON.stringify({
+              eventId: selectedEventId,
+              albumId: selectedAlbumId || '',
+              items: registeredItems,
+            }),
+          });
+        }
+      } else {
+        // Parallel chunked server upload (2 files per request, 4 concurrent requests)
+        const chunks = [];
+        for (let i = 0; i < uploadFiles.length; i += 2) {
+          chunks.push(uploadFiles.slice(i, i + 2));
+        }
+
+        let cursor = 0;
+        const CONCURRENCY = 4;
+
+        async function worker() {
+          while (cursor < chunks.length) {
+            const batch = chunks[cursor++];
+            const descriptorsMap = {};
+
+            if (extractFacesOnUpload) {
+              await Promise.all(
+                batch.map(async (file, idx) => {
+                  descriptorsMap[idx] = await extractFaceDescriptorsFromFile(file);
+                })
+              );
+            }
+
+            const formData = new FormData();
+            formData.append('eventId', selectedEventId);
+            if (selectedAlbumId) formData.append('albumId', selectedAlbumId);
+            formData.append('faceDescriptorsJson', JSON.stringify(descriptorsMap));
+            batch.forEach((f) => formData.append('files', f));
+
+            let success = false;
+            for (let attempt = 1; attempt <= 2 && !success; attempt++) {
+              try {
+                await apiRequest('/upload', {
+                  method: 'POST',
+                  body: formData,
+                });
+                success = true;
+              } catch (err) {
+                if (attempt === 2) {
+                  failed += batch.length;
+                  notify('error', err.message);
+                }
+              }
+            }
+
+            done += batch.length;
+            setUploadProgress({ done, total: uploadFiles.length, failed });
+          }
+        }
+
+        await Promise.all(Array.from({ length: Math.min(CONCURRENCY, chunks.length) }, worker));
+      }
+    } catch (err) {
+      notify('error', err.message);
     }
 
     setUploading(false);
     setUploadFiles([]);
-    notify(
-      failed > 0 ? 'error' : 'success',
-      `Queued ${done - failed}/${uploadFiles.length} photos for background compression & Drive sync.`
-    );
+    if (failed === 0) {
+      notify('success', `Uploaded ${done}/${uploadFiles.length} photos successfully.`);
+    }
     loadSelectedEventPhotos(selectedEventId);
   }
 

@@ -436,6 +436,60 @@ async function handleApi(request, env) {
     }
   }
 
+  if (path === '/photos/register' && method === 'POST') {
+    const { eventId, albumId = '', items = [] } = await request.json();
+    if (!eventId || !Array.isArray(items) || items.length === 0) {
+      return jsonResponse({ error: 'eventId and items are required.' }, 400);
+    }
+    const batch = {};
+    const now = new Date().toISOString();
+    const actorId = request.headers.get('x-admin-id') || 'owner-1';
+    for (const item of items) {
+      const photoId = crypto.randomUUID();
+      const faceDescriptors = Array.isArray(item.faceDescriptors) ? item.faceDescriptors : [];
+      batch[photoId] = {
+        id: photoId,
+        eventId,
+        albumId: albumId || '',
+        originalName: item.originalName || 'photo.jpg',
+        status: 'ready',
+        driveOriginalId: item.driveOriginalId,
+        drivePreviewId: item.drivePreviewId || item.driveOriginalId,
+        driveFolderPath: item.driveFolderPath || '',
+        storageMode: 'drive_direct',
+        previewUrl: `/api/photos/${photoId}/preview`,
+        originalUrl: `/api/photos/${photoId}/download`,
+        sizeOriginal: Number(item.sizeOriginal || 0),
+        sizePreview: Number(item.sizePreview || 0),
+        facesDetected: faceDescriptors.length,
+        faceDescriptors,
+        matchedClients: {},
+        isPublicEventPhoto: false,
+        isFeatured: false,
+        uploadedBy: actorId,
+        createdAt: now,
+      };
+    }
+    await dbUpdate(env, 'photos', batch);
+    await logAudit(env, request, {
+      action: 'photos_uploaded',
+      targetType: 'event',
+      targetId: eventId,
+      details: `${items.length} photo(s) uploaded to Drive`,
+    });
+    return jsonResponse({ ok: true, count: items.length }, 201);
+  }
+
+  if (path === '/upload' && method === 'POST') {
+    return jsonResponse(
+      {
+        error:
+          'On Cloudflare Workers, sign in with Google (top right) so photos upload directly to your Google Drive in parallel, or use Albums -> Sync Photos from Drive.',
+      },
+      400
+    );
+  }
+
   const eventPhotosMatch = path.match(/^\/events\/([^/]+)\/photos$/);
   if (eventPhotosMatch && method === 'GET') {
     const eventId = eventPhotosMatch[1];

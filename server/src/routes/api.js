@@ -713,6 +713,55 @@ router.post('/upload', requireRole('editor'), upload.array('files', 100), async 
   }
 });
 
+router.post('/photos/register', requireRole('editor'), async (req, res, next) => {
+  try {
+    const { eventId, albumId = '', items = [] } = req.body;
+    if (!eventId || !Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ error: 'eventId and items are required.' });
+    }
+    const batch = {};
+    const now = new Date().toISOString();
+    for (const item of items) {
+      const photoId = uuidv4();
+      const faceDescriptors = Array.isArray(item.faceDescriptors) ? item.faceDescriptors : [];
+      batch[photoId] = {
+        id: photoId,
+        eventId,
+        albumId: albumId || '',
+        originalName: item.originalName || 'photo.jpg',
+        status: 'ready',
+        driveOriginalId: item.driveOriginalId,
+        drivePreviewId: item.drivePreviewId || item.driveOriginalId,
+        driveFolderPath: item.driveFolderPath || '',
+        storageMode: 'drive_direct',
+        previewUrl: `/api/photos/${photoId}/preview`,
+        originalUrl: `/api/photos/${photoId}/download`,
+        sizeOriginal: Number(item.sizeOriginal || 0),
+        sizePreview: Number(item.sizePreview || 0),
+        facesDetected: faceDescriptors.length,
+        faceDescriptors,
+        matchedClients: {},
+        isPublicEventPhoto: false,
+        isFeatured: false,
+        uploadedBy: req.adminActor.id,
+        createdAt: now,
+      };
+    }
+    await dbUpdate('photos', batch);
+    await logAudit({
+      actorId: req.adminActor.id,
+      actorName: req.adminActor.name,
+      action: 'photos_uploaded',
+      targetType: 'event',
+      targetId: eventId,
+      details: `${items.length} photo(s) uploaded to Drive`,
+    });
+    res.status(201).json({ ok: true, count: items.length });
+  } catch (err) {
+    next(err);
+  }
+});
+
 /* ── Admin Photo Management & Face Match Review ───────────────────────────── */
 
 router.get('/events/:eventId/photos', requireRole('viewer'), async (req, res, next) => {
