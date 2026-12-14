@@ -386,9 +386,8 @@ export default function AdminDashboard({ user, onOpenClientMode }) {
 
             const prevUp = await uploadFileToDrive({
               accessToken: driveToken,
-              blob: compressed.blob,
+              fileBlob: compressed.blob,
               fileName: compressed.fileName,
-              mimeType: 'image/jpeg',
               folderId: previewsFolderId,
             });
 
@@ -396,9 +395,8 @@ export default function AdminDashboard({ user, onOpenClientMode }) {
             if (includeOriginals && originalsFolderId) {
               const origUp = await uploadFileToDrive({
                 accessToken: driveToken,
-                blob: file,
+                fileBlob: file,
                 fileName: file.name,
-                mimeType: file.type || 'image/jpeg',
                 folderId: originalsFolderId,
               });
               origId = origUp.id;

@@ -259,14 +259,16 @@ export function getDriveThumbnailUrl(fileId, width = 1000) {
 export function uploadFileToDrive({
   accessToken,
   fileBlob,
+  blob,
   fileName,
   folderId,
   onProgress,
 }) {
   return new Promise((resolve, reject) => {
+    const actualBlob = fileBlob || blob;
     const metadata = {
       name: fileName,
-      mimeType: fileBlob.type || 'image/jpeg',
+      mimeType: actualBlob?.type || 'image/jpeg',
     };
     if (folderId) {
       metadata.parents = [folderId];
@@ -290,7 +292,7 @@ export function uploadFileToDrive({
     const bodyBlob = new Blob([
       metadataPart,
       mediaHeader,
-      fileBlob,
+      actualBlob,
       closeDelimiter,
     ]);
 
