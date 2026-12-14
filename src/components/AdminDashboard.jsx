@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { getStoredDriveToken } from '../firebase';
+import { getStoredDriveToken, signInWithGoogleDrive } from '../firebase';
 import {
   apiRequest,
   getActiveAdminActor,
@@ -337,136 +337,98 @@ export default function AdminDashboard({ user, onOpenClientMode }) {
 
     let done = 0;
     let failed = 0;
-    const driveToken = getStoredDriveToken();
+    let driveToken = getStoredDriveToken();
 
     try {
-      // Fast parallel path when signed in with Google Drive (works on Cloudflare Workers & Node)
-      if (driveToken && selectedEvent) {
-        const safeName = `${selectedEvent.name.replace(/\s+/g, '_')}_${selectedEvent.date}`;
-        const originalsFolderId = await findOrCreateFolderPath(driveToken, `PhotoSquare/${safeName}/originals`);
-        const previewsFolderId = await findOrCreateFolderPath(driveToken, `PhotoSquare/${safeName}/previews`);
-        await shareFolderPublicly(driveToken, previewsFolderId).catch(() => {});
-
-        const CONCURRENCY = 5;
-        let cursor = 0;
-        let pendingFlush = [];
-
-        async function flushRegistered() {
-          if (pendingFlush.length === 0) return;
-          const toSend = pendingFlush;
-          pendingFlush = [];
-          await apiRequest('/photos/register', {
-            method: 'POST',
-            body: JSON.stringify({
-              eventId: selectedEventId,
-              albumId: selectedAlbumId || '',
-              items: toSend,
-            }),
-          });
-        }
-
-        async function worker() {
-          while (cursor < uploadFiles.length) {
-            const file = uploadFiles[cursor++];
-            try {
-              const [compressed, faceDescriptors] = await Promise.all([
-                compressImageToLimit(file),
-                extractFacesOnUpload ? extractFaceDescriptorsFromFile(file) : Promise.resolve([]),
-              ]);
-
-              const prevUp = await uploadFileToDrive({
-                accessToken: driveToken,
-                blob: compressed.blob,
-                fileName: compressed.fileName,
-                mimeType: 'image/jpeg',
-                folderId: previewsFolderId,
-              });
-
-              let origId = prevUp.id;
-              if (includeOriginals) {
-                const origUp = await uploadFileToDrive({
-                  accessToken: driveToken,
-                  blob: file,
-                  fileName: file.name,
-                  mimeType: file.type || 'image/jpeg',
-                  folderId: originalsFolderId,
-                });
-                origId = origUp.id;
-              }
-
-              pendingFlush.push({
-                originalName: file.name,
-                driveOriginalId: `drive-public:${origId}`,
-                drivePreviewId: `drive-public:${prevUp.id}`,
-                driveFolderPath: `/${safeName}`,
-                sizeOriginal: includeOriginals ? file.size : compressed.blob.size,
-                sizePreview: compressed.blob.size,
-                faceDescriptors,
-              });
-
-              if (pendingFlush.length >= 10) {
-                await flushRegistered();
-              }
-            } catch {
-              failed++;
-            } finally {
-              done++;
-              setUploadProgress({ done, total: uploadFiles.length, failed });
-            }
-          }
-        }
-
-        await Promise.all(Array.from({ length: Math.min(CONCURRENCY, uploadFiles.length) }, worker));
-        await flushRegistered();
-      } else {
-        // Pipelined: each of 5 workers compresses 1 photo (with safe fallback) and uploads immediately
-        const CONCURRENCY = 5;
-        let cursor = 0;
-
-        async function worker() {
-          while (cursor < uploadFiles.length) {
-            const file = uploadFiles[cursor++];
-            try {
-              let fileToUpload = file;
-              if (!includeOriginals) {
-                try {
-                  const res = await compressImageToLimit(file, 450 * 1024);
-                  fileToUpload = new File([res.blob], res.fileName, { type: 'image/jpeg' });
-                } catch {
-                  fileToUpload = file;
-                }
-              }
-
-              let descriptors = [];
-              if (extractFacesOnUpload) {
-                descriptors = await extractFaceDescriptorsFromFile(fileToUpload);
-              }
-
-              const formData = new FormData();
-              formData.append('eventId', selectedEventId);
-              if (selectedAlbumId) formData.append('albumId', selectedAlbumId);
-              formData.append('faceDescriptorsJson', JSON.stringify({ 0: descriptors }));
-              formData.append('files', fileToUpload);
-
-              const endpoint = includeOriginals ? '/upload' : '/photos/upload-compressed';
-              await apiRequest(endpoint, {
-                method: 'POST',
-                body: formData,
-              });
-            } catch (err) {
-              failed++;
-              notify('error', err.message);
-            } finally {
-              done++;
-              setUploadProgress({ done, total: uploadFiles.length, failed });
-            }
-          }
-        }
-
-        await Promise.all(
-          Array.from({ length: Math.min(CONCURRENCY, uploadFiles.length) }, worker)
-        );
+      if (!driveToken) {
+        const authRes = await signInWithGoogleDrive();
+        driveToken = authRes?.accessToken || getStoredDriveToken();
       }
+      if (!driveToken || !selectedEvent) {
+        notify('error', 'Please connect Google Drive to upload photos directly from your browser.');
+        setUploading(false);
+        return;
+      }
+
+      const safeName = `${selectedEvent.name.replace(/\s+/g, '_')}_${selectedEvent.date}`;
+      const originalsFolderId = includeOriginals
+        ? await findOrCreateFolderPath(driveToken, `PhotoSquare/${safeName}/originals`)
+        : null;
+      const previewsFolderId = await findOrCreateFolderPath(driveToken, `PhotoSquare/${safeName}/previews`);
+      await shareFolderPublicly(driveToken, previewsFolderId).catch(() => {});
+
+      const CONCURRENCY = 5;
+      let cursor = 0;
+      let pendingFlush = [];
+
+      async function flushRegistered() {
+        if (pendingFlush.length === 0) return;
+        const toSend = pendingFlush;
+        pendingFlush = [];
+        await apiRequest('/photos/register', {
+          method: 'POST',
+          body: JSON.stringify({
+            eventId: selectedEventId,
+            albumId: selectedAlbumId || '',
+            items: toSend,
+          }),
+        });
+      }
+
+      async function worker() {
+        while (cursor < uploadFiles.length) {
+          const file = uploadFiles[cursor++];
+          try {
+            const [compressed, faceDescriptors] = await Promise.all([
+              compressImageToLimit(file),
+              extractFacesOnUpload ? extractFaceDescriptorsFromFile(file) : Promise.resolve([]),
+            ]);
+
+            const prevUp = await uploadFileToDrive({
+              accessToken: driveToken,
+              blob: compressed.blob,
+              fileName: compressed.fileName,
+              mimeType: 'image/jpeg',
+              folderId: previewsFolderId,
+            });
+
+            let origId = prevUp.id;
+            if (includeOriginals && originalsFolderId) {
+              const origUp = await uploadFileToDrive({
+                accessToken: driveToken,
+                blob: file,
+                fileName: file.name,
+                mimeType: file.type || 'image/jpeg',
+                folderId: originalsFolderId,
+              });
+              origId = origUp.id;
+            }
+
+            pendingFlush.push({
+              originalName: file.name,
+              driveOriginalId: `drive-public:${origId}`,
+              drivePreviewId: `drive-public:${prevUp.id}`,
+              driveFolderPath: `/${safeName}`,
+              sizeOriginal: includeOriginals ? file.size : compressed.blob.size,
+              sizePreview: compressed.blob.size,
+              faceDescriptors,
+            });
+
+            if (pendingFlush.length >= 10) {
+              await flushRegistered();
+            }
+          } catch (err) {
+            failed++;
+            notify('error', err.message || 'Drive upload failed for a photo.');
+          } finally {
+            done++;
+            setUploadProgress({ done, total: uploadFiles.length, failed });
+          }
+        }
+      }
+
+      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, uploadFiles.length) }, worker));
+      await flushRegistered();
     } catch (err) {
       notify('error', err.message);
     }
@@ -1088,6 +1050,25 @@ export default function AdminDashboard({ user, onOpenClientMode }) {
               />
               Also upload full-res originals (slower)
             </label>
+
+            {getStoredDriveToken() ? (
+              <span className="badge badge-success">Google Drive Connected (Direct Upload)</span>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                onClick={async () => {
+                  try {
+                    await signInWithGoogleDrive();
+                    notify('success', 'Google Drive connected for direct bulk upload.');
+                  } catch (err) {
+                    notify('error', err.message);
+                  }
+                }}
+              >
+                Connect Google Drive
+              </button>
+            )}
           </div>
 
           <div
