@@ -10,6 +10,7 @@ import { extractFaceDescriptorsFromFile } from '../utils/faceMatcher';
 import { compressImageToLimit, formatBytes } from '../utils/compressImage';
 import {
   findOrCreateFolderPath,
+  listFolderFileNames,
   shareFolderPublicly,
   uploadFileToDrive,
 } from '../utils/googleDrive';
@@ -337,6 +338,7 @@ export default function AdminDashboard({ user, onOpenClientMode }) {
 
     let done = 0;
     let failed = 0;
+    let skipped = 0;
     let driveToken = getStoredDriveToken();
 
     try {
@@ -356,6 +358,10 @@ export default function AdminDashboard({ user, onOpenClientMode }) {
         : null;
       const previewsFolderId = await findOrCreateFolderPath(driveToken, `PhotoSquare/${safeName}/previews`);
       await shareFolderPublicly(driveToken, previewsFolderId).catch(() => {});
+
+      const existingPreviewNames = await listFolderFileNames(driveToken, previewsFolderId).catch(
+        () => new Set()
+      );
 
       const CONCURRENCY = 5;
       let cursor = 0;
@@ -379,10 +385,22 @@ export default function AdminDashboard({ user, onOpenClientMode }) {
         while (cursor < uploadFiles.length) {
           const file = uploadFiles[cursor++];
           try {
+            const dotIdx = file.name.lastIndexOf('.');
+            const jpgName = `${dotIdx > 0 ? file.name.slice(0, dotIdx) : file.name}.jpg`;
+            if (
+              existingPreviewNames.has(file.name.toLowerCase()) ||
+              existingPreviewNames.has(jpgName.toLowerCase())
+            ) {
+              skipped++;
+              continue;
+            }
+
             const [compressed, faceDescriptors] = await Promise.all([
               compressImageToLimit(file),
               extractFacesOnUpload ? extractFaceDescriptorsFromFile(file) : Promise.resolve([]),
             ]);
+
+            existingPreviewNames.add(compressed.fileName.toLowerCase());
 
             const prevUp = await uploadFileToDrive({
               accessToken: driveToken,
@@ -434,7 +452,11 @@ export default function AdminDashboard({ user, onOpenClientMode }) {
     setUploading(false);
     setUploadFiles([]);
     if (failed === 0) {
-      notify('success', `Uploaded ${done}/${uploadFiles.length} photos successfully.`);
+      const uploadedCount = done - skipped;
+      notify(
+        'success',
+        `Uploaded ${uploadedCount} photo(s)${skipped > 0 ? `, skipped ${skipped} already in Drive` : ''}.`
+      );
     }
     loadSelectedEventPhotos(selectedEventId);
   }
