@@ -25,13 +25,15 @@ app.use(express.json({ limit: '15mb' }));
 
 app.use('/api', apiRouter);
 
-if (fs.existsSync(distDir)) {
-  app.use(express.static(distDir));
-  app.get('*', (req, res, next) => {
-    if (req.path.startsWith('/api')) return next();
-    res.sendFile(path.join(distDir, 'index.html'));
-  });
-}
+const indexHtmlPath = path.join(distDir, 'index.html');
+app.use(express.static(distDir));
+app.get('*', (req, res, next) => {
+  if (req.path.startsWith('/api')) return next();
+  if (!fs.existsSync(indexHtmlPath)) {
+    return res.status(503).send('Frontend build in progress. Please refresh in a moment.');
+  }
+  res.sendFile(indexHtmlPath);
+});
 
 app.use((err, _req, res, _next) => {
   console.error('[API Error]', err);
