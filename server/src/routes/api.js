@@ -764,6 +764,78 @@ router.post('/photos/register', requireRole('editor'), async (req, res, next) =>
   }
 });
 
+router.post(
+  '/photos/upload-compressed',
+  requireRole('editor'),
+  upload.array('files', 20),
+  async (req, res, next) => {
+    try {
+      const { eventId, albumId = '' } = req.body;
+      if (!eventId || !req.files || req.files.length === 0) {
+        return res.status(400).json({ error: 'eventId and compressed files are required.' });
+      }
+      const event = await dbGet(`events/${eventId}`);
+      if (!event) return res.status(404).json({ error: 'Event not found.' });
+
+      let descriptorsByIndex = {};
+      if (req.body.faceDescriptorsJson) {
+        try {
+          descriptorsByIndex = JSON.parse(req.body.faceDescriptorsJson);
+        } catch {
+          descriptorsByIndex = {};
+        }
+      }
+
+      const folders = await ensureEventDriveFolders(event.name, event.date);
+      const batch = {};
+      const now = new Date().toISOString();
+
+      await Promise.all(
+        req.files.map(async (file, i) => {
+          const photoId = uuidv4();
+          const faceDescriptors = Array.isArray(descriptorsByIndex[i])
+            ? descriptorsByIndex[i]
+            : [];
+          const up = await uploadBufferToStorage({
+            buffer: file.buffer,
+            fileName: file.originalname,
+            mimeType: file.mimetype || 'image/jpeg',
+            folderId: folders.previewsId,
+            mode: folders.mode,
+          });
+          batch[photoId] = {
+            id: photoId,
+            eventId,
+            albumId: albumId || '',
+            originalName: file.originalname,
+            status: 'ready',
+            driveOriginalId: up.fileId,
+            drivePreviewId: up.fileId,
+            driveFolderPath: folders.folderPath,
+            storageMode: folders.mode,
+            previewUrl: `/api/photos/${photoId}/preview`,
+            originalUrl: `/api/photos/${photoId}/download`,
+            sizeOriginal: file.size,
+            sizePreview: file.size,
+            facesDetected: faceDescriptors.length,
+            faceDescriptors,
+            matchedClients: {},
+            isPublicEventPhoto: false,
+            isFeatured: false,
+            uploadedBy: req.adminActor.id,
+            createdAt: now,
+          };
+        })
+      );
+
+      await dbUpdate('photos', batch);
+      res.status(201).json({ ok: true, count: req.files.length });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 /* ── Admin Photo Management & Face Match Review ───────────────────────────── */
 
 router.get('/events/:eventId/photos', requireRole('viewer'), async (req, res, next) => {

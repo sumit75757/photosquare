@@ -53,14 +53,42 @@ export async function apiRequest(path, options = {}) {
 }
 
 export function subscribeRealtime(onEvent) {
-  const es = new EventSource('/api/stream');
-  es.onmessage = (e) => {
-    try {
-      const data = JSON.parse(e.data);
-      onEvent(data);
-    } catch {
-      // ignore keepalive/parse errors
-    }
+  let closed = false;
+  let pollTimer = null;
+  let es = null;
+
+  function startPolling() {
+    if (closed || pollTimer) return;
+    pollTimer = setInterval(() => {
+      if (!closed) onEvent({ type: 'poll', timestamp: Date.now() });
+    }, 12000);
+  }
+
+  try {
+    es = new EventSource('/api/stream');
+    es.onmessage = (e) => {
+      try {
+        const data = JSON.parse(e.data);
+        onEvent(data);
+      } catch {
+        // ignore keepalive/parse errors
+      }
+    };
+    es.onerror = () => {
+      // On serverless/Worker hosts where SSE closes immediately, switch cleanly to polling
+      if (es) {
+        es.close();
+        es = null;
+      }
+      startPolling();
+    };
+  } catch {
+    startPolling();
+  }
+
+  return () => {
+    closed = true;
+    if (es) es.close();
+    if (pollTimer) clearInterval(pollTimer);
   };
-  return () => es.close();
 }

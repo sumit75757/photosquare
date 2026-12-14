@@ -448,7 +448,8 @@ export default function AdminDashboard({ user, onOpenClientMode }) {
               formData.append('faceDescriptorsJson', JSON.stringify({ 0: descriptors }));
               formData.append('files', fileToUpload);
 
-              await apiRequest('/upload', {
+              const endpoint = includeOriginals ? '/upload' : '/photos/upload-compressed';
+              await apiRequest(endpoint, {
                 method: 'POST',
                 body: formData,
               });

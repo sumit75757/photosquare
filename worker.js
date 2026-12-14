@@ -480,11 +480,76 @@ async function handleApi(request, env) {
     return jsonResponse({ ok: true, count: items.length }, 201);
   }
 
+  if (path === '/photos/upload-compressed' && method === 'POST') {
+    const formData = await request.formData();
+    const eventId = formData.get('eventId');
+    const albumId = formData.get('albumId') || '';
+    const files = formData.getAll('files');
+    if (!eventId || !files || files.length === 0) {
+      return jsonResponse({ error: 'eventId and compressed files are required.' }, 400);
+    }
+
+    let descriptorsByIndex = {};
+    const descJson = formData.get('faceDescriptorsJson');
+    if (descJson) {
+      try {
+        descriptorsByIndex = JSON.parse(String(descJson));
+      } catch {
+        descriptorsByIndex = {};
+      }
+    }
+
+    const photoBatch = {};
+    const blobBatch = {};
+    const now = new Date().toISOString();
+    const actorId = request.headers.get('x-admin-id') || 'owner-1';
+
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      if (typeof file === 'string') continue;
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      let binary = '';
+      for (let j = 0; j < bytes.length; j += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(j, j + 0x8000));
+      }
+      const b64 = btoa(binary);
+      const photoId = crypto.randomUUID();
+      const faceDescriptors = Array.isArray(descriptorsByIndex[i]) ? descriptorsByIndex[i] : [];
+
+      blobBatch[photoId] = b64;
+      photoBatch[photoId] = {
+        id: photoId,
+        eventId,
+        albumId: String(albumId || ''),
+        originalName: file.name || 'photo.jpg',
+        status: 'ready',
+        driveOriginalId: `rtdb-blob:${photoId}`,
+        drivePreviewId: `rtdb-blob:${photoId}`,
+        storageMode: 'rtdb_blob',
+        previewUrl: `/api/photos/${photoId}/preview`,
+        originalUrl: `/api/photos/${photoId}/download`,
+        sizeOriginal: bytes.length,
+        sizePreview: bytes.length,
+        facesDetected: faceDescriptors.length,
+        faceDescriptors,
+        matchedClients: {},
+        isPublicEventPhoto: false,
+        isFeatured: false,
+        uploadedBy: actorId,
+        createdAt: now,
+      };
+    }
+
+    await dbUpdate(env, 'photoBlobs', blobBatch);
+    await dbUpdate(env, 'photos', photoBatch);
+    return jsonResponse({ ok: true, count: Object.keys(photoBatch).length }, 201);
+  }
+
   if (path === '/upload' && method === 'POST') {
     return jsonResponse(
       {
         error:
-          'On Cloudflare Workers, sign in with Google (top right) so photos upload directly to your Google Drive in parallel, or use Albums -> Sync Photos from Drive.',
+          'Use frontend-compressed upload (/api/photos/upload-compressed) or sign in with Google Drive.',
       },
       400
     );
